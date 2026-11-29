@@ -9,7 +9,7 @@
  *   视频  GET  https://api.bilibili.com/x/web-interface/view
  *         GET  https://api.bilibili.com/x/player/playurl (fnval=4048 DASH)
  * ============================================================ */
-const { app, BrowserWindow, ipcMain, session, dialog, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, session, dialog, shell, nativeImage, Menu } = require('electron');
 const { spawn, spawnSync, execSync } = require('child_process');
 const fs = require('fs');
 const fsp = require('fs/promises');
@@ -1755,6 +1755,21 @@ function createMainWindow() {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+  mainWin.webContents.on('context-menu', (_e, params) => {
+    if (!params.isEditable) return;
+    const menu = Menu.buildFromTemplate([
+      { label: '撤销', role: 'undo' },
+      { label: '重做', role: 'redo' },
+      { type: 'separator' },
+      { label: '剪切', role: 'cut' },
+      { label: '复制', role: 'copy' },
+      { label: '粘贴', role: 'paste' },
+      { label: '删除', role: 'delete' },
+      { type: 'separator' },
+      { label: '全选', role: 'selectAll' },
+    ]);
+    menu.popup({ window: mainWin });
   });
   mainWin.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
