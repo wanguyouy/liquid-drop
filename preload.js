@@ -40,7 +40,16 @@ contextBridge.exposeInMainWorld('bili', {
   saveTelegramPhoto: (args) => ipcRenderer.invoke('telegram:save-photo', args),
   /* MTProto:用本机 tdata 已登录的授权解析/下载(私密频道、预览关闭的频道都能拿) */
   fetchTelegramMt: (args) => ipcRenderer.invoke('telegram:mtfetch', args),
+  probeTelegramMt: (args) => ipcRenderer.invoke('telegram:mt-probe', args),
   downloadTelegramMt: (args) => ipcRenderer.invoke('telegram:mtdownload', args),
+  /* 下载队列:多任务并行 + 链接与进度持久化 */
+  queueList: () => ipcRenderer.invoke('queue:list'),
+  queueAdd: (args) => ipcRenderer.invoke('queue:add', args),
+  queueRemove: (id) => ipcRenderer.invoke('queue:remove', id),
+  queueRetry: (id) => ipcRenderer.invoke('queue:retry', id),
+  queueClearDone: () => ipcRenderer.invoke('queue:clear-done'),
+  queueOpen: (p) => ipcRenderer.invoke('queue:open', p),
+  onQueueUpdate: (cb) => ipcRenderer.on('queue:update', (_e, p) => cb(p)),
   /* Telegram 本地缓存恢复(离线:解本机 Telegram Desktop 的 tdata) */
   tglProbe: (opts) => ipcRenderer.invoke('tglocal:probe', opts),
   tglScan: (opts) => ipcRenderer.invoke('tglocal:scan', opts),

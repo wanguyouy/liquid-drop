@@ -1,8 +1,8 @@
 {
-  "name": "bilibili-unfollow-app",
-  "productName": "B站一键取关助手",
+  "name": "liquid-drop",
+  "productName": "Liquid Drop",
   "version": "1.0.0",
-  "description": "Bilibili 一键取关桌面应用(Electron)",
+  "description": "多平台内容下载 + B 站批量取关桌面工具(Electron)",
   "main": "main.js",
   "author": "local",
   "license": "MIT",
@@ -20,8 +20,8 @@
     "node-forge": "^1.4.0"
   },
   "build": {
-    "appId": "com.local.bilibili-unfollow",
-    "productName": "B站一键取关助手",
+    "appId": "com.local.liquid-drop",
+    "productName": "Liquid Drop",
     "directories": {
       "output": "dist"
     },
@@ -39,6 +39,8 @@
       "telegram-mtproto.js",
       "telegram-authkey.js",
       "telegram-dl.js",
+      "telegram-part.js",
+      "download-queue.js",
       "wx-proxy.js",
       "wxv-collect.js",
       "wxv-decrypt.js",

@@ -92,7 +92,21 @@ function fromAweme(aweme) {
   return out;
 }
 
-/* 扩展名:先看响应类型,再看 URL 后缀。抖音常用 .~tplv-xxx.jpeg?x-expires=... */
+/* 文件头嗅探:CDN 的 content-type 经常骗人 —— 微信公众号图片的原图接口
+   (320.wxapp.tc.qq.com/stodownload)把 GIF 动图一律标成 image/jpeg,
+   18 张动图全被存成 .jpg,双击打不开也动不了。字节头才是唯一真相。 */
+function sniffExt(buf) {
+  if (!buf || buf.length < 12) return '';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return '.gif';      // GIF87a / GIF89a
+  if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return '.jpg';      // JPEG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return '.png'; // PNG / APNG
+  if (buf[0] === 0x42 && buf[1] === 0x4D) return '.bmp';                         // BM
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return '.webp';
+  if (buf.slice(4, 8).toString('ascii') === 'ftyp' && /avif|avis/.test(buf.slice(8, 12).toString('ascii'))) return '.avif';
+  return '';
+}
+
+/* 扩展名:先看字节头(最可靠),再看响应类型,最后看 URL 后缀。抖音常用 .~tplv-xxx.jpeg?x-expires=... */
 function extOf(ctype, url) {
   const c = String(ctype || '').toLowerCase();
   if (/png/.test(c)) return '.png';
@@ -141,7 +155,8 @@ async function fetchOne(urls, opts) {
       }
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.length < 512) throw new Error('图片过小(' + buf.length + 'B)');
-      return { ok: true, buf: buf, ext: extOf(ctype, u) };
+      /* 字节头优先:content-type 可能把 GIF 谎报成 jpeg(公众号原图接口就这样) */
+      return { ok: true, buf: buf, ext: sniffExt(buf) || extOf(ctype, u) };
     } catch (e) {
       lastErr = e;
     }
@@ -190,4 +205,4 @@ async function downloadAll(args) {
   };
 }
 
-module.exports = { IMG_MAX, pickUrls, urlsOfItem, fromAweme, extOf, safeName, fetchOne, downloadAll };
+module.exports = { IMG_MAX, pickUrls, urlsOfItem, fromAweme, extOf, sniffExt, safeName, fetchOne, downloadAll };

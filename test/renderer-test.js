@@ -376,13 +376,37 @@ function makeBili(log) {
     checkLogin: () => ok({ loggedIn: false }),
     ffmpegCheck: () => ok({ ok: true, path: 'ffmpeg' }),
     wxvStatus: () => ok({}),
+    wxvCacheInfo: () => { log.wxSteps = (log.wxSteps || []).concat('info'); return ok({ ok: true, running: [], targets: ['a/Code Cache', 'b/Cache'], backups: [], pageSeen: 0 }); },
+    wxvCacheClear: () => { log.wxSteps = (log.wxSteps || []).concat('clear'); return ok({ ok: true, message: '已清理 2 个目录' }); },
+    wxvStart: () => { log.wxSteps = (log.wxSteps || []).concat('start'); return ok({ ok: true, port: 8899 }); },
+    wxvInstallCert: () => { log.wxSteps = (log.wxSteps || []).concat('cert'); return ok({ ok: true }); },
     emojiStatus: () => ok({ tool: { found: true, version: 'x' } }),
     emojiAccounts: () => ok({ ok: true, accounts: [] }),
-    pickSave: () => ok(''),
+    pickSave: () => ok(log.pickSavePath || ''),
+    queueList: () => ok(log.queueTasks || []),
+    queueAdd: (args) => {
+      log.queueAdds = (log.queueAdds || []).concat([args]);
+      return ok({ ok: true, task: { id: 'qnew' } });
+    },
+    queueRemove: (id) => { log.queueRemoved = id; return ok({ ok: true }); },
+    queueRetry: (id) => { log.queueRetried = id; return ok({ ok: true }); },
+    queueClearDone: () => ok({ ok: true }),
+    queueOpen: (p) => { log.queueOpened = p; return ok({ ok: true }); },
+    onQueueUpdate: (cb) => { log.queueUpdate = cb; },
+    probeTelegramMt: (args) => {
+      log.lastMtProbe = args;
+      return ok({ ok: true, resumedFrom: 1048576, total: 4194304, canResume: true });
+    },
+    downloadTelegramMt: (args) => {
+      log.mtCalls = (log.mtCalls || []).concat([args]);
+      if (log.mtFail) return ok({ ok: false, message: '模拟断网', keepPart: true, dest: args.dest });
+      return ok({ ok: true, dest: args.dest, bytes: 4194304, resumedFrom: 1048576 });
+    },
     pickDir: () => ok('D:\\图集'),
     fetchWechatArticle: () => ok(WX_ARTICLE),
     downloadWechatImages: (args) => { log.wxDownload += 1; log.lastWx = args; return ok({ ok: true, dir: 'D:\\图集\\初秋偶尔拍一下三次元题材', saved: args.images.length, failed: 0 }); },
-    onDlProgress: noop, onLoginSuccess: noop,
+    onDlProgress: (cb) => { (log.dlProgressCbs = log.dlProgressCbs || []).push(cb); },
+    onLoginSuccess: noop,
     onWxvCaptured: noop, onWxvLog: noop, onWxvStatus: noop, onWxvFeed: noop,
     onEmojiLog: noop, onEmojiProgress: noop, onEmojiDone: noop,
   };
@@ -398,7 +422,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async function main() {
   const doc = createDocument(path.join(R, 'index.html'));
-  const log = { thumb: 0, export: 0, lastExport: null, progress: null, wxDownload: 0, lastWx: null };
+  const log = { thumb: 0, export: 0, lastExport: null, progress: null, wxDownload: 0, lastWx: null, wxSteps: [] };
   const sandbox = {
     document: doc,
     console,
@@ -510,6 +534,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check('解析后显示标题', st('vTitle') === '初秋偶尔拍一下三次元题材', st('vTitle'));
   check('元信息含张数与体积', /图片消息/.test(st('vMeta')) && /2 张/.test(st('vMeta')) && /83\.0 MB/.test(st('vMeta')), st('vMeta'));
   check('元信息标明含封面', /含封面/.test(st('vMeta')), st('vMeta'));
+  check('有封面时显示封面开关且默认勾选',
+    !evalIn("document.getElementById('coverWrap').classList.contains('hidden')") && evalIn("document.getElementById('coverChk').checked"), '');
   const wxOpts = evalIn("document.querySelectorAll('#qualitySel option').length");
   check('清晰度下拉 = 原图/压缩图 两档', wxOpts === 2, wxOpts + ' 档');
   check('按钮文案为保存图集', /保存图集/.test(st('downloadBtn')), st('downloadBtn'));
@@ -524,6 +550,136 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   evalIn("document.getElementById('downloadBtn').click()");
   await wait(80);
   check('切到压缩图后不带原图兜底', !!(log.lastWx && log.lastWx.images[0].length === 1 && /^https:\/\/mmbiz/.test(log.lastWx.images[0][0])), JSON.stringify(log.lastWx && log.lastWx.images[0]));
+  /* 取消封面勾选:只下正文 2 张，names 也跟着缩短 */
+  evalIn("document.getElementById('coverChk').checked=false");
+  evalIn("document.getElementById('downloadBtn').click()");
+  await wait(80);
+  check('取消勾选后只下正文图(不下载封面)',
+    !!(log.lastWx && log.lastWx.images.length === 2 && log.lastWx.images.every((g) => !/cover/.test(g[0]))),
+    JSON.stringify(log.lastWx && log.lastWx.images));
+  check('取消勾选后 names 与图片对齐(无封面)，编号仍从 01 起',
+    !!(log.lastWx && log.lastWx.names.length === 2 && log.lastWx.names.every((n) => n === '')),
+    JSON.stringify(log.lastWx && log.lastWx.names));
+  check('取消勾选后的成功文案报 2 张', /已保存 2 张/.test(st('dlStatus')), st('dlStatus').slice(0, 80));
+  /* 重新解析别的平台:封面开关要收起，不能残留在下一份解析结果里 */
+  evalIn("document.getElementById('coverChk').checked=true");
+  const wxNoCover = JSON.parse(JSON.stringify(WX_ARTICLE));
+  wxNoCover.hasCover = false;
+  wxNoCover.modes.forEach((m) => { m.images = m.images.filter((it) => it.label !== '封面'); });
+  sandbox.window.bili.fetchWechatArticle = () => ok(wxNoCover);
+  evalIn("document.getElementById('parseBtn').click()");
+  await wait(80);
+  check('无封面的图集不显示封面开关',
+    evalIn("document.getElementById('coverWrap').classList.contains('hidden')"), '');
+  check('无封面图集元信息不写「含封面」', !/含封面/.test(st('vMeta')), st('vMeta'));
+  sandbox.window.bili.fetchWechatArticle = () => ok(WX_ARTICLE);
+
+  /* 11. MTProto 断点续传:探测进度 → 失败露重试 → 点重试复用同一路径 */
+  const mtArgs = "({media:{docId:'1',accessHash:'2',kind:'document',size:4194304},dest:'D:/movie.mp4',title:'片子'})";
+  log.mtFail = true;
+  evalIn('runTelegramMtDownload(' + mtArgs + ')');
+  await wait(80);
+  check('续传探测把进度条定位到 25%', evalIn("document.getElementById('dlPct').textContent") === '25%', evalIn("document.getElementById('dlPct').textContent"));
+  check('失败后只留兜底按钮，不再提示手动续传',
+    !evalIn("document.getElementById('retryBtn').classList.contains('hidden')") && /进度已保留/.test(st('dlStatus')) && !/点「重试/.test(st('dlStatus')),
+    st('dlStatus').slice(0, 80));
+  check('探测拿到同一保存路径', !!(log.lastMtProbe && log.lastMtProbe.dest === 'D:/movie.mp4'), JSON.stringify(log.lastMtProbe));
+  log.mtFail = false;
+  evalIn("document.getElementById('retryBtn').click()");
+  await wait(80);
+  check('点重试直接复用上次参数，不再选文件',
+    (log.mtCalls || []).length === 2 && log.mtCalls[1].dest === 'D:/movie.mp4',
+    JSON.stringify((log.mtCalls || []).map((x) => x.dest)));
+  check('续传成功后重试按钮收起',
+    evalIn("document.getElementById('retryBtn').classList.contains('hidden')") && /已保存/.test(st('dlStatus')),
+    st('dlStatus').slice(0, 80));
+
+  /* 12. 下载队列：点下载=入队，解析不锁；任务行按 taskId 更新 */
+  log.pickSavePath = 'D:\\队列\\b.mp4';
+  log.queueAdds = [];
+  evalIn("tgVideo = {mt:true, link:'https://t.me/c/1', title:'测试频道', items:[{docId:'1',size:4194304,filename:'a.mp4'},{docId:'2',size:2048,filename:'b.mp4'}]}");
+  evalIn("document.getElementById('qualitySel').innerHTML='<option value=\"0\">a</option><option value=\"1\">b</option>'");
+  evalIn("document.getElementById('qualitySel').value='1'");
+  evalIn("document.getElementById('shareInput').value='https://t.me/c/1'");
+  evalIn("dlPlatform='telegram'");
+  evalIn("document.getElementById('downloadBtn').click()");
+  await wait(60);
+  check('MTProto 下载改为入队，存链接与第几个媒体',
+    !!(log.queueAdds && log.queueAdds.length === 1 &&
+      log.queueAdds[0].link === 'https://t.me/c/1' && log.queueAdds[0].itemIndex === 1 &&
+      log.queueAdds[0].dest === 'D:\\队列\\b.mp4'),
+    JSON.stringify(log.queueAdds));
+  check('入队后解析/下载按钮都不锁',
+    !evalIn("document.getElementById('parseBtn').disabled") && !evalIn("document.getElementById('downloadBtn').disabled"));
+  check('入队后清空输入框，可马上粘下一条', evalIn("document.getElementById('shareInput').value") === '');
+
+  /* 12b. 图文混帖:选「全部下载」时选一次目录,整组入队且文件名不重名 */
+  log.queueAdds = [];
+  evalIn("tgVideo = {mt:true, link:'https://t.me/c/2', title:'图文帖', items:[{docId:'1',msgId:2473,kind:'photo',size:2048},{docId:'2',msgId:2474,kind:'photo',size:3072},{docId:'3',msgId:2475,kind:'document',mime:'video/mp4',size:4096}]}");
+  evalIn("document.getElementById('qualitySel').innerHTML='<option value=\"all\">全部</option><option value=\"0\">图1</option>'");
+  evalIn("document.getElementById('qualitySel').value='all'");
+  evalIn("dlPlatform='telegram'");
+  evalIn("document.getElementById('downloadBtn').click()");
+  await wait(60);
+  check('整组下载:三条媒体全部入队', !!(log.queueAdds && log.queueAdds.length === 3), JSON.stringify(log.queueAdds && log.queueAdds.length));
+  check('整组下载:itemIndex 覆盖全部媒体',
+    !!(log.queueAdds && log.queueAdds.map((x) => x.itemIndex).join(',') === '0,1,2'),
+    JSON.stringify(log.queueAdds && log.queueAdds.map((x) => x.itemIndex)));
+  check('整组下载:保存到所选目录且文件名不重名',
+    !!(log.queueAdds && log.queueAdds.every((x) => x.dest.indexOf('D:\\图集\\') === 0) &&
+      new Set(log.queueAdds.map((x) => x.dest)).size === 3),
+    JSON.stringify(log.queueAdds && log.queueAdds.map((x) => x.dest)));
+
+  log.queueUpdate && log.queueUpdate({ tasks: [
+    { id: 'qa', link: 'https://t.me/c/1', dest: 'D:\\队列\\a.mp4', title: '任务甲', status: 'downloading', received: 250, total: 1000, error: '' },
+    { id: 'qb', link: 'https://t.me/c/2', dest: 'D:\\队列\\b.mp4', title: '任务乙', status: 'error', received: 100, total: 1000, error: '模拟断网' },
+  ] });
+  const qHtml = () => evalIn("document.getElementById('queueList').innerHTML");
+  check('队列渲染出两条任务', /任务甲/.test(qHtml()) && /任务乙/.test(qHtml()), qHtml().slice(0, 120));
+  check('失败任务露出重试按钮',
+    /♻️/.test(qHtml()) &&
+    evalIn("(function(){var q=document.getElementById('queueList').children[1].children[0];return q.children[2]&&q.children[2].dataset.qact})()") === 'retry');
+  check('失败原因显示在任务行', /模拟断网/.test(qHtml()));
+
+  log.dlProgressCbs[0]({ key: 'queue', taskId: 'qa', received: 750, total: 1000 });
+  await wait(20);
+  check('进度按 taskId 只更新对应任务', /下载中 75%/.test(qHtml()), qHtml().slice(0, 200));
+  check('另一条任务进度未被串改', /失败 10%/.test(qHtml()));
+
+  evalIn("queueAction('qb','retry')");
+  await wait(30);
+  check('重试按钮走队列重试接口', log.queueRetried === 'qb', String(log.queueRetried));
+  evalIn("queueAction('qa','del')");
+  await wait(30);
+  check('删除按钮走队列移除接口', log.queueRemoved === 'qa', String(log.queueRemoved));
+
+  /* 13. 侧栏导航：切模块只显示对应视图，自动展开其中的折叠卡
+     （假 DOM 不支持属性选择器，用 .cls 遍历代替） */
+  const viewIds = { download: 'viewDownload', wx: 'viewWx' };
+  const navIds = { download: 'navDownload', wx: 'navWx' };
+  const viewShown = (name) => evalIn("!document.getElementById('" + viewIds[name] + "').classList.contains('hidden')");
+  const navActive = (name) => evalIn("document.getElementById('" + navIds[name] + "').classList.contains('active')");
+  const clickNav = (name) => evalIn("document.getElementById('" + navIds[name] + "').click()");
+  check('默认停在视频下载视图', viewShown('download') && !viewShown('wx'));
+  clickNav('wx');
+  await wait(20);
+  check('点侧栏切到微信视频号', viewShown('wx') && navActive('wx') && !viewShown('download'));
+  check('进入模块自动展开折叠卡', evalIn("document.getElementById('wxCard').open === true"));
+  clickNav('download');
+  await wait(20);
+  check('能切回下载视图', viewShown('download') && !viewShown('wx'));
+
+  /* 14. 视频号一键启动:检查微信 → 清缓存 → 启动捕获 → 自动装证书 */
+  evalIn("document.getElementById('navWx').click()");
+  await wait(20);
+  evalIn("document.getElementById('wxStartBtn').click()");
+  await wait(40);
+  check('一键启动串起清缓存+捕获+装证书',
+    log.wxSteps.join('>') === 'info>clear>start>cert', log.wxSteps.join('>'));
+  check('一键启动后提示重开微信播放',
+    /重开微信/.test(st('wxStatus')), st('wxStatus').slice(0, 100));
+  check('高级工具默认收起',
+    evalIn("!document.getElementById('wxAdvanced').open"));
 
   const failed = checks.filter((c) => !c.pass).length;
   const out = path.join(__dirname, 'result.json');

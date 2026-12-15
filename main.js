@@ -1,5 +1,5 @@
 /* ============================================================
- * B 站一键取关助手 - Electron 主进程
+ * Liquid Drop - Electron 主进程
  * 职责:窗口管理、B 站登录(持久会话)、代理渲染进程调用 B 站接口
  *       + 视频下载:解析分享链接 → 下载视频/音频流 → ffmpeg 合并
  * 接口(与网页端一致):
@@ -1374,12 +1374,78 @@ ipcMain.handle('telegram:mtfetch', async (_e, args) => {
   }
 });
 
-ipcMain.handle('telegram:mtdownload', async (_e, args) => {
+/* 断点续传状态由 telegram-part.js 管:.part 存字节,.meta.json 记媒体身份 */
+const tgPart = require('./telegram-part');
+
+/* 选完保存位置先问一眼有没有可续的分片,界面好把进度条直接拉到位 */
+ipcMain.handle('telegram:mt-probe', async (_e, args) => {
+  const a = args || {};
+  const media = a.media;
+  const dest = String(a.dest || '').trim();
+  if (!media || !dest) return { ok: false, message: '缺参数' };
+  try {
+    const info = await tgPart.readPart(dest + '.part', media);
+    return {
+      ok: true,
+      dest: dest,
+      resumedFrom: info.usable ? info.size : 0,
+      total: info.total,
+      canResume: !!(info.usable && (!info.total || info.size < info.total)),
+    };
+  } catch (e) {
+    return { ok: false, message: (e && e.message) || String(e) };
+  }
+});
+
+/* 单次下载尝试:校验分片身份 → 从断点拉 → 成功后收尾。
+   失败不删分片;异常上带 keepPart 交给外层自动续传循环。 */
+async function tgMtDownloadOnce(dest, media, title, onProgressCustom) {
+  const prep = await tgPart.prepare(dest + '.part', media);
+  const tmp = prep.part;
+  const partMetaPath = tgPart.metaPath(tmp);
+  await tgPart.writeMeta(tmp, media, dest);
+  if (prep.resumeFrom > 0) {
+    dyVideoLog('[TG-MT] 从 ' + Math.round(prep.resumeFrom / 1024 / 1024) + ' MB 继续 ' + dest);
+  }
+  if (prep.movedAside) dyVideoLog('[TG-MT] 旧分片来源不符,已挪到 ' + prep.movedAside);
+  try {
+    const r = await tgMt.downloadMedia({
+      media: media,
+      proxy: undefined,
+      dest: tmp,
+      startOffset: prep.resumeFrom,
+      chunkRetries: 2,
+      requestTimeout: 60000, // 1MB 块给足时间，超时会作废连接再重连
+      onLog: (m) => dyVideoLog('[TG-MT] ' + m),
+      onProgress: (p) => {
+        /* 队列任务要带 taskId，界面才知道进度归谁；单任务下载维持老频道 */
+        if (typeof onProgressCustom === 'function') onProgressCustom(p);
+        else sendToMain('dl:progress', { key: 'tgv', received: p.received, total: p.total || media.size });
+      },
+    });
+    await fsp.rename(tmp, dest);
+    await fsp.rm(partMetaPath, { force: true });
+    dyVideoLog('[TG-MT] 下载完成 ' + dest + ' (' + Math.round(r.bytes / 1024) + ' KB)');
+    return { dest: dest, bytes: r.bytes, resumedFrom: r.resumedFrom, downloaded: r.downloaded };
+  } catch (e) {
+    /* 只有连分片都没生成(如会话读取失败)才顺手清掉 meta */
+    try { await fsp.stat(tmp); } catch (_) {
+      try { await fsp.rm(partMetaPath, { force: true }); } catch (_) { /* ignore */ }
+    }
+    e.keepPart = true;
+    e.dest = dest;
+    throw e;
+  }
+}
+
+/* 具名化:单任务 IPC 与下载队列共用同一条自动续传逻辑。
+   opts.onProgress 由队列传入(带 taskId)，不传就走老的单任务频道。 */
+async function tgMtDownloadAuto(args, opts) {
+  const o = opts || {};
   const a = args || {};
   const media = a.media;
   if (!media) return { ok: false, message: '缺媒体信息' };
   let dest = String(a.dest || '').trim();
-  let tmp = '';
   try {
     if (!dest) {
       const dir = app.getPath('downloads');
@@ -1397,24 +1463,91 @@ ipcMain.handle('telegram:mtdownload', async (_e, args) => {
         n += 1;
       }
     }
-    tmp = dest + '.part';
-    dyVideoLog('[TG-MT] 开始下载 dc' + media.dcId + ' ' + (media.filename || media.msgId) + ' -> ' + dest);
-    const r = await tgMt.downloadMedia({
-      media: media,
-      proxy: undefined,
-      dest: tmp,
-      onProgress: (p) => sendToMain('dl:progress', { key: 'tgv', received: p.received, total: p.total || media.size }),
-    });
-    await fsp.rename(tmp, dest);
-    tmp = '';
-    dyVideoLog('[TG-MT] 下载完成 ' + dest + ' (' + Math.round(r.bytes / 1024) + ' KB)');
-    return { ok: true, dest: dest, bytes: r.bytes };
+
+    /* 自动续传:网络断了就在本次点击里自己重来,不打扰用户。
+       每次重来都重新读 .part 的真实大小,从新断点接着拉。 */
+    const AUTO_RESUMES = 4;
+    const total = Number(media.size) || 0;
+    let firstResume = 0;
+    let lastErr = null;
+    for (let attempt = 0; attempt <= AUTO_RESUMES; attempt += 1) {
+      if (attempt > 0) {
+        dyVideoLog('[TG-MT] 自动续传 #' + attempt + '，无需人工操作');
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+      const info = await tgPart.readPart(dest + '.part', media);
+      const size = info.usable ? info.size : 0;
+      if (attempt === 0) firstResume = size;
+
+      /* 极端情况:分片已经完整,只是上次改名没成功 —— 直接收尾 */
+      if (size && total && size >= total) {
+        try {
+          await fsp.rename(dest + '.part', dest);
+          await fsp.rm(info.metaPath, { force: true });
+          dyVideoLog('[TG-MT] 分片已完整，直接收尾 ' + dest);
+          return { ok: true, dest: dest, bytes: size, resumedFrom: size, downloaded: 0, autoRetries: attempt };
+        } catch (e) { /* 改名失败就继续走下载流程 */ }
+      }
+
+      if (attempt > 0) {
+        dyVideoLog('[TG-MT] 当前进度 ' + Math.round(size / 1048576) + ' MB / ' + Math.round(total / 1048576) + ' MB');
+      }
+      try {
+        const r = await tgMtDownloadOnce(dest, media, a.title, o.onProgress);
+        return {
+          ok: true,
+          dest: dest,
+          bytes: r.bytes,
+          resumedFrom: firstResume || r.resumedFrom,
+          downloaded: r.downloaded,
+          autoRetries: attempt,
+        };
+      } catch (e) {
+        lastErr = e;
+        const msg = String((e && e.message) || e);
+        if (!e.keepPart) break;
+        /* 授权/引用坏了,自动重试也没用,别白等 */
+        if (/AUTH_KEY|SESSION_EXPIRED|FILE_REFERENCE|SESSION_RESTART|INPUT_|PEER_/.test(msg)) break;
+      }
+    }
+    const msg = (lastErr && lastErr.message) || String(lastErr || '下载失败');
+    dyVideoLog('[TG-MT] 自动续传 ' + AUTO_RESUMES + ' 次后仍失败(进度保留):' + msg);
+    return { ok: false, message: msg, dest: dest, keepPart: true, autoRetries: AUTO_RESUMES };
   } catch (e) {
-    if (tmp) { try { await fsp.rm(tmp, { force: true }); } catch (_) { /* ignore */ } }
     const msg = (e && e.message) || String(e);
-    dyVideoLog('[TG-MT] 下载失败:' + msg);
-    return { ok: false, message: msg };
+    dyVideoLog('[TG-MT] 下载异常(进度保留):' + msg);
+    return { ok: false, message: msg, dest: dest, keepPart: true };
   }
+}
+
+ipcMain.handle('telegram:mtdownload', (_e, args) => tgMtDownloadAuto(args));
+
+/* ============================================================
+ * 下载队列:多条链接同时下，退出应用后链接与进度都还在
+ * ------------------------------------------------------------
+ * 账本只在 userData/downloads.json；真正的进度在 .part 文件里。
+ * 队列复用上面的 tgMtDownloadAuto，所以自动续传 / 代理回退 /
+ * 超时重连这些已验证过的逻辑，一条都没落下。
+ * ============================================================ */
+const { DownloadQueue } = require('./download-queue');
+const dlQueue = new DownloadQueue({
+  userDataDir: app.getPath('userData'),
+  fetchPost: (args) => tgMt.fetchPost(args),
+  download: (args, opts) => tgMtDownloadAuto(args, opts),
+  probe: (partPath, media) => tgPart.readPart(partPath, media),
+  send: sendToMain,
+  log: dyVideoLog,
+  maxParallel: 3,
+});
+
+ipcMain.handle('queue:list', () => dlQueue.list());
+ipcMain.handle('queue:add', (_e, args) => dlQueue.add(args));
+ipcMain.handle('queue:remove', (_e, id) => dlQueue.remove(id));
+ipcMain.handle('queue:retry', (_e, id) => dlQueue.retry(id));
+ipcMain.handle('queue:clear-done', () => dlQueue.clearDone());
+ipcMain.handle('queue:open', async (_e, p) => {
+  const r = await shell.openPath(String(p || ''));
+  return { ok: !r, message: r };
 });
 
 /* ============================================================
@@ -1703,7 +1836,7 @@ ipcMain.handle('emoji:stop', () => {
 
 /* ---------- 排障自检 ----------
    双击快捷方式没法看控制台,所以「别的机器上跑不起来」时让用户带参数启动:
-       B站一键取关助手.exe --wxv-diagnose
+       Liquid Drop.exe --wxv-diagnose
    结果同时写进 wx-captures/diagnose.txt 并弹窗显示,直接截图发过来就能定位。 */
 function runDiagnose() {
   let text = '';
@@ -1738,15 +1871,17 @@ function runDiagnose() {
 app.on('before-quit', () => {
   // 退出前落盘索引 + 还原系统代理,避免残留 127.0.0.1:8899 导致断网
   try { wxv.shutdown(); } catch (e) { /* ignore */ }
+  // 队列进度是节流写盘的，退出时补一次，别让最后几秒白下
+  try { dlQueue.flush(); } catch (e) { /* ignore */ }
 });
 /* ---------- 主窗口 ---------- */
 function createMainWindow() {
   mainWin = new BrowserWindow({
-    width: 780,
-    height: 720,
-    minWidth: 640,
+    width: 1120,
+    height: 760,
+    minWidth: 820,
     minHeight: 560,
-    title: 'B 站助手 · 视频下载',
+    title: 'Liquid Drop · 视频下载',
     autoHideMenuBar: true,
     backgroundColor: '#f6f7f9',
     webPreferences: {
@@ -1801,6 +1936,8 @@ if (!gotTheLock) {
     const tglProbeIdx = process.argv.indexOf('--tglocal-probe');
     if (tglProbeIdx >= 0) { runTglocalProbe(process.argv[tglProbeIdx + 1] || ''); return; }
     createMainWindow();
+    /* 恢复上次的队列：链接还在、.part 还在，1.5 秒后自动接着下 */
+    dlQueue.load().catch((e) => dyVideoLog('[队列] 恢复失败:' + ((e && e.message) || e)));
   });
 }
 
@@ -1827,10 +1964,10 @@ app.on('web-contents-created', function (_e, wc) {
 });
 
 /* 抖音解析探头:双击启动没法看控制台,让用户带参数跑一次,把结果发回来。
-     B站一键取关助手.exe --dy-probe "https://v.douyin.com/xxxx/"
+     Liquid Drop.exe --dy-probe "https://v.douyin.com/xxxx/"
    结果写到 data/dy-probe.json 并弹窗显示。 */
 /* 抖音解析探头:双击启动没法看控制台,让用户带参数跑一次,把结果发回来。
-     B站一键取关助手.exe --dy-probe "https://v.douyin.com/xxxx/"
+     Liquid Drop.exe --dy-probe "https://v.douyin.com/xxxx/"
    会依次做「链接识别 → 分享页 → 真实捕获(和界面上点识别完全同一条路)」,
    结果写到 data/dy-probe.json 并弹窗显示。 */
 async function runDyProbe(link) {
@@ -1891,7 +2028,7 @@ async function runDyProbe(link) {
 }
 
 /* 支付宝解析探头:和 --dy-probe 一个套路,给"双击启动看不到控制台"的场景用。
-     B站一键取关助手.exe --ap-probe "https://ur.lepudding.com/xxxx"
+     Liquid Drop.exe --ap-probe "https://ur.lepudding.com/xxxx"
    会走「短链 → contentId → 接口 → 清晰度 → 真实下载」全程,结果落盘并弹窗。 */
 async function runApProbe(link) {
   const out = { time: new Date().toISOString(), link: String(link || '').slice(0, 300), logFile: dyLogFile() };
@@ -1936,7 +2073,7 @@ async function runApProbe(link) {
 
 /* 公众号图文/图片消息探头:只解析不整包下载(原图单张可达 40MB+),
    顺手 HEAD 校验前两张直链。
-     B站一键取关助手.exe --wxarticle-probe "https://mp.weixin.qq.com/s/xxxx" */
+     Liquid Drop.exe --wxarticle-probe "https://mp.weixin.qq.com/s/xxxx" */
 async function runWxArticleProbe(link) {
   const out = { time: new Date().toISOString(), link: String(link || '').slice(0, 300), logFile: dyLogFile() };
   try {
@@ -2000,7 +2137,7 @@ async function runWxArticleProbe(link) {
 
 /* Telegram 解析探头:同套路,顺手把「代理是否通」也记下来 ——
    这个平台九成的"解析失败"其实是代理没开/被改。
-     B站一键取关助手.exe --tg-probe "https://t.me/频道名/123" */
+     Liquid Drop.exe --tg-probe "https://t.me/频道名/123" */
 async function runTgProbe(link) {
   const out = { time: new Date().toISOString(), link: String(link || '').slice(0, 300), logFile: dyLogFile() };
   try {
@@ -2050,7 +2187,7 @@ async function runTgProbe(link) {
 
 /* 本地缓存探头:不联网,只解本机 tdata。用来判断「扫描结果为空」到底是
    没找到 tdata、开了应用锁,还是缓存目录被清过。
-     B站一键取关助手.exe --tglocal-probe "自定义tdata路径(可省略)" */
+     Liquid Drop.exe --tglocal-probe "自定义tdata路径(可省略)" */
 async function runTglocalProbe(tdata) {
   const out = { time: new Date().toISOString(), logFile: dyLogFile() };
   const custom = String(tdata || '').trim();

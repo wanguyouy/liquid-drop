@@ -186,10 +186,12 @@ class MtpSession {
       });
     }
     sock.setNoDelay(true);
-    sock.on('data', (d) => this.onData(d));
-    sock.on('error', (e) => this.onFatal(e));
-    sock.on('close', () => this.onFatal(new Error('连接已断开')));
+    /* 旧 socket 的迟到事件不能误伤重连后的新 socket */
+    sock.on('data', (d) => { if (this.socket === sock) this.onData(d); });
+    sock.on('error', (e) => { if (this.socket === sock) this.onFatal(e); });
+    sock.on('close', () => { if (this.socket === sock) this.onFatal(new Error('连接已断开')); });
     this.socket = sock;
+    this.buffer = Buffer.alloc(0);
     // intermediate 传输层握手：发 0xEEEEEEEE
     sock.write(Buffer.from([0xee, 0xee, 0xee, 0xee]));
     this.log('已连上 DC' + this.dcId + ' ' + ip + ':443' + (this.proxy ? ' via ' + this.proxy.host + ':' + this.proxy.port : ' 直连'));
@@ -261,10 +263,12 @@ class MtpSession {
     framed.writeUInt32LE(packet.length, 0);
     packet.copy(framed, 4);
     return new Promise((resolve, reject) => {
+      const timeoutMs = Math.max(1000, Number(this.requestTimeout) || 20000);
+      /* 超时不能只 reject 当前请求：那条 TCP 连接多半已经半死不活了。
+         交给 onFatal 一起作废，下次重试才会真的重连，而不是继续往黑洞里写。 */
       const timer = setTimeout(() => {
-        this.props.delete(reqMsgId.toString(16));
-        reject(new Error('请求超时（20s）'));
-      }, 20000);
+        this.onFatal(new Error('请求超时（' + (timeoutMs / 1000) + 's）'));
+      }, timeoutMs);
       this.props.set(reqMsgId.toString(16), { resolve, reject, timer, body });
       this.log('→ req=' + reqMsgId + ' phy=' + phyMsgId + ' seq=' + phySeq + (acks.length ? ' (带 ' + acks.length + ' 条 ack)' : '') + ' len=' + body.length);
       try { this.socket.write(framed); } catch (e) { reject(e); }
@@ -421,11 +425,15 @@ class MtpSession {
 
   onFatal(err) {
     this.log('连接层错误:' + ((err && err.message) || err));
+    const dead = this.socket;
+    this.socket = null; // 先置空,避免 destroy 触发的 close 事件再递归进来
+    try { if (dead) dead.destroy(); } catch (_) { /* ignore */ }
     for (const [, e] of this.props) {
       clearTimeout(e.timer);
       if (e.reject) e.reject(err);
     }
     this.props.clear();
+    this.buffer = Buffer.alloc(0);
   }
 
   close() {

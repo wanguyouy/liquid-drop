@@ -7,6 +7,7 @@ let dyVideo = null;
 let apVideo = null;
 let tgVideo = null;
 let wxArticle = null;
+let tgLastMt = null; // 最近一次 MTProto 下载参数,失败后「重试」直接复用,不用重新选文件
 
 function detectPlatform(text) {
   const t = String(text || '');
@@ -71,7 +72,12 @@ async function parseShare() {
   let p = detectPlatform(text);
   $('videoPanel').classList.add('hidden');
   $('biliOptions').classList.add('hidden');
+  const coverWrap = $('coverWrap');
+  if (coverWrap) coverWrap.classList.add('hidden');
   biliVideo = null; biliPlay = null; dyVideo = null; apVideo = null; tgVideo = null; wxArticle = null;
+  tgLastMt = null;
+  const retryBtn = $('retryBtn');
+  if (retryBtn) retryBtn.classList.add('hidden');
   $('downloadBtn').disabled = true;
   try {
     if (!p) {
@@ -236,6 +242,9 @@ async function parseWechat(text) {
   $('videoPanel').classList.remove('hidden');
   $('vTitle').textContent = r.title || '公众号图集';
   const meta = ['公众号', r.kind === 'images' ? '图片消息' : '图文', r.count + ' 张'];
+  /* 封面开关只在真的解析到封面时出现;没封面的图文/视频消息不露这个选项 */
+  const coverWrap = $('coverWrap');
+  if (coverWrap) coverWrap.classList.toggle('hidden', !r.hasCover);
   if (r.hasCover) meta.push('含封面');
   if (first.totalText) meta.push('约 ' + first.totalText);
   $('vMeta').textContent = meta.join(' · ');
@@ -364,7 +373,10 @@ async function startWechatDownload() {
   if (!v) return;
   const modes = v.modes || [];
   const mode = modes[Number($('qualitySel').value) || 0] || modes[0];
-  const imgs = (mode && mode.images) || [];
+  let imgs = (mode && mode.images) || [];
+  /* 「一起下载封面」没勾就剔除封面那张;正文图编号仍从 01 起,不受影响 */
+  const coverChk = $('coverChk');
+  if (coverChk && !coverChk.checked) imgs = imgs.filter((it) => it.label !== '封面');
   if (!imgs.length) { dlStatus('没有可下载的图片'); return; }
   const dir = await window.bili.pickDir('选择保存图集的文件夹（会在其中新建子文件夹）');
   if (!dir) return;
@@ -405,7 +417,7 @@ async function parseTelegramMt(text) {
       return { ok: false };
     }
     const label = (r.channel && r.channel.title) || (r.channel && r.channel.username) || 'Telegram';
-    tgVideo = { mt: true, title: label, items: items };
+    tgVideo = { mt: true, link: text, title: label, items: items };
     $('videoPanel').classList.remove('hidden');
     $('vTitle').textContent = items.length > 1 ? label + '（' + items.length + ' 个媒体）' : label;
     const first = items[0];
@@ -418,9 +430,10 @@ async function parseTelegramMt(text) {
     $('vMeta').textContent = meta.join(' · ');
     renderImgStrip([]);
     $('pageWrap').classList.add('hidden');
-    /* 每个媒体一档"清晰度" */
+    /* 多媒体帖子:第一档「整组下载」,后面每档是单个媒体 */
     $('biliOptions').classList.remove('hidden');
-    $('qualitySel').innerHTML = items
+    $('qualitySel').innerHTML = (items.length > 1
+      ? '<option value="all">全部下载（' + items.length + ' 个媒体）</option>' : '') + items
       .map((it, i) => {
         const name = it.filename || it.text || (it.kind === 'photo' ? 'photo' : 'media');
         const tag = it.kind === 'photo' ? '图片'
@@ -428,7 +441,7 @@ async function parseTelegramMt(text) {
         return '<option value="' + i + '">' + esc(tag + ' · ' + name) + (it.size ? ' · ' + esc(fmtSize(it.size)) : '') + '</option>';
       })
       .join('');
-    $('downloadBtn').textContent = '选择保存位置并下载';
+    $('downloadBtn').textContent = items.length > 1 ? '选择目录并全部下载' : '选择保存位置并下载';
     dlStatus('');
     $('downloadBtn').disabled = false;
     return { ok: true };
@@ -472,31 +485,172 @@ async function startTelegramDownload() {
   }
 }
 
-/* MTProto 下载:媒体元数据交主进程,由 MTProto 分块拉回后落盘 */
+/* MTProto 下载:加入队列后立刻返回，解析按钮不锁，可以马上粘下一条链接。
+   队列只存链接+路径+第几个媒体，执行时重新解析拿最新 media 再走断点续传。
+   图文混帖(图+视频连发)默认整组下载:选一次目录,每个媒体自动生成不重名的文件。 */
 async function startTelegramMtDownload() {
   const v = tgVideo;
-  const pick = (v.items || [])[Number($('qualitySel').value) || 0];
-  if (!pick) { dlStatus('没有可下载的媒体'); return; }
-  const rawName = pick.filename || pick.text || ((v.title || 'Telegram') + '_' + pick.msgId);
-  const dot = (/\.(\w{2,5})$/.exec(rawName) || [])[1];
-  const ext = pick.kind === 'photo' ? 'jpg'
-    : (dot ? dot.toLowerCase()
-      : (/mp4/.test(pick.mime || '') ? 'mp4' : /webm/.test(pick.mime || '') ? 'webm' : 'bin'));
-  const baseName = (dot ? rawName.replace(/\.\w{2,5}$/, '') : rawName) || ('telegram_' + pick.msgId);
-  let savePath = await window.bili.pickSave(sanitizeName(baseName) + '.' + ext);
-  if (!savePath) return;
+  const all = v.items || [];
+  if (!all.length) { dlStatus('没有可下载的媒体'); return; }
+
+  /* 选择下载哪些:下拉选「整组」时全下,否则只下选中的那一个 */
+  const choice = $('qualitySel').value;
+  const whole = choice === 'all' || all.length === 1;
+  const picks = whole ? all.map((it, i) => ({ it, i })) : [{ it: all[Number(choice) || 0], i: Number(choice) || 0 }];
+  if (!picks.length || picks.some((p) => !p.it)) { dlStatus('没有可下载的媒体'); return; }
+
+  const extOf = (it) => {
+    const dot = (/\.(\w{2,5})$/.exec(it.filename || it.text || '') || [])[1];
+    return it.kind === 'photo' ? 'jpg'
+      : (dot ? dot.toLowerCase()
+        : (/mp4/.test(it.mime || '') ? 'mp4' : /webm/.test(it.mime || '') ? 'webm' : 'bin'));
+  };
+  const nameOf = (it, i) => {
+    const raw = it.filename || it.text || ((v.title || 'Telegram') + '_' + it.msgId);
+    const noExt = raw.replace(/\.\w{2,5}$/, '');
+    return sanitizeName((noExt || ('telegram_' + it.msgId)).slice(0, 60)) + '_' + (i + 1) + '.' + extOf(it);
+  };
+
+  /* 整组:选一次目录;单条:保持原来的「选文件」体验 */
+  let dests;
+  if (picks.length > 1) {
+    const dir = await window.bili.pickDir('选择保存目录（' + picks.length + ' 个媒体）');
+    if (!dir) return;
+    dests = picks.map((p) => dir.replace(/[\\/]+$/, '') + '\\' + nameOf(p.it, p.i));
+  } else {
+    const p = picks[0];
+    const chosen = await window.bili.pickSave(nameOf(p.it, p.i));
+    if (!chosen) return;
+    dests = [chosen];
+  }
+
+  /* 老版 preload(还没热更新)兜底:只走第一个媒体 */
+  if (!window.bili.queueAdd) return runTelegramMtDownload({ media: picks[0].it, dest: dests[0], title: v.title });
+
+  let added = 0, dup = 0, lastErr = '';
+  for (let k = 0; k < picks.length; k += 1) {
+    const p = picks[k];
+    const label = v.title + ' · ' + (p.it.filename || p.it.text || ('媒体' + (p.i + 1))).slice(0, 40);
+    const r = await window.bili.queueAdd({
+      link: v.link,
+      itemIndex: p.i,
+      dest: dests[k],
+      title: label,
+      total: Number(p.it.size) || 0,
+    });
+    if (!r || !r.ok) { lastErr = (r && r.message) || '无响应'; continue; }
+    if (r.duplicate) dup += 1; else added += 1;
+  }
+  const msg = added ? ('✅ 已加入队列 ' + added + ' 个媒体') : (dup ? '这些任务都已在队列里了' : '加入队列失败:' + lastErr);
+  dlStatus(msg + (dup ? '（' + dup + ' 个已存在）' : ''));
+  $('shareInput').value = '';
+  setDlBar(0);
+  await refreshQueue();
+}
+
+/* ---------- 下载队列 ---------- */
+let queueTasks = [];
+
+function queueStatusText(s) {
+  return { queued: '排队中', downloading: '下载中', done: '已完成', error: '失败' }[s] || s;
+}
+function queueStatusClass(s) {
+  return { queued: 'qstatus-queued', downloading: 'qstatus-down', done: 'qstatus-done', error: 'qstatus-error' }[s] || '';
+}
+function queuePct(t) {
+  return t && t.total ? Math.min(100, Math.round((t.received || 0) / t.total * 100)) : 0;
+}
+
+function renderQueue() {
+  const box = $('queueList');
+  if (!box) return;
+  const count = $('queueCount');
+  if (count) count.textContent = queueTasks.length + ' 个任务';
+  if (!queueTasks.length) { box.innerHTML = ''; return; }
+  box.innerHTML = queueTasks.map((t) => {
+    const pct = queuePct(t);
+    const size = t.total ? fmtSize(t.received) + ' / ' + fmtSize(t.total) : fmtSize(t.received);
+    const meta = t.status === 'error' && t.error
+      ? '<span class="qerr">' + esc(t.error) + '</span> · ' + esc(t.dest)
+      : esc(size) + ' · ' + esc(t.dest);
+    const bar = t.status === 'done' ? 'bar-pink' : 'bar-blue';
+    return '<div class="qitem" data-qid="' + esc(t.id) + '">' +
+      '<div class="qrow">' +
+        '<span class="qtitle" title="' + esc(t.link) + '">' + esc(t.title || t.link) + '</span>' +
+        '<span class="qstatus ' + queueStatusClass(t.status) + '">' + queueStatusText(t.status) + ' ' + pct + '%</span>' +
+        (t.status === 'error' ? '<button class="qbtn" data-qact="retry" title="重新下载">♻️</button>' : '') +
+        (t.status === 'done' ? '<button class="qbtn" data-qact="open" title="打开文件所在文件夹">📁</button>' : '') +
+        (t.status === 'downloading' ? '' : '<button class="qbtn" data-qact="del" title="移除任务">✕</button>') +
+      '</div>' +
+      '<div class="progress slim"><div class="bar ' + bar + '" style="width:' + pct + '%"></div></div>' +
+      '<div class="qmeta">' + meta + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function updateQueueProgress(p) {
+  const t = queueTasks.find((x) => x.id === p.taskId);
+  if (!t) return;
+  t.received = p.received || 0;
+  if (p.total) t.total = p.total;
+  renderQueue();
+}
+
+async function refreshQueue() {
+  if (!window.bili.queueList) return;
+  try {
+    const r = await window.bili.queueList();
+    if (Array.isArray(r)) queueTasks = r;
+    renderQueue();
+  } catch (_) { /* 队列不可用时不影响主界面 */ }
+}
+
+async function queueAction(id, act) {
+  if (act === 'retry') await window.bili.queueRetry(id);
+  else if (act === 'del') await window.bili.queueRemove(id);
+  else if (act === 'open') await window.bili.queueOpen((queueTasks.find((x) => x.id === id) || {}).dest);
+  await refreshQueue();
+}
+
+async function runTelegramMtDownload(args) {
+  if (dlRunning) return;
   dlRunning = true;
   $('downloadBtn').disabled = true;
   $('parseBtn').disabled = true;
   setDlBar(0);
   dlStatus('MTProto 下载中…(走本机登录态,跨 DC 会自动迁移授权)');
   try {
-    const r = await window.bili.downloadTelegramMt({ media: pick, dest: savePath, title: v.title });
-    if (!r.ok) throw new Error(r.message);
+    /* 先探一眼老分片,让用户马上看到「接上了」而不是从 0% 开始跳 */
+    if (window.bili.probeTelegramMt) {
+      try {
+        const probe = await window.bili.probeTelegramMt({ media: args.media, dest: args.dest });
+        if (probe && probe.ok && probe.resumedFrom > 0) {
+          const pct = probe.total ? Math.min(99, Math.round(probe.resumedFrom / probe.total * 100)) : 0;
+          setDlBar(pct); // 静默接上断点，不弹提示、不用人手点
+        }
+      } catch (_) { /* 探测失败不影响下载 */ }
+    }
+    const r = await window.bili.downloadTelegramMt(args);
+    if (!r.ok) {
+      const err = new Error(r.message);
+      err.keepPart = r.keepPart !== false;
+      throw err;
+    }
     setDlBar(100);
-    dlStatus('✅ 已保存:' + (r.dest || savePath));
+    tgLastMt = null;
+    const retryBtn = $('retryBtn');
+    if (retryBtn) retryBtn.classList.add('hidden');
+    dlStatus('✅ 已保存:' + (r.dest || args.dest));
   } catch (e) {
-    dlStatus('❌ 下载失败:' + ((e && e.message) || e));
+    const msg = ((e && e.message) || String(e));
+    if (e && e.keepPart) {
+      tgLastMt = args;
+      const retryBtn = $('retryBtn');
+      if (retryBtn) retryBtn.classList.remove('hidden');
+      dlStatus('❌ 下载失败:' + msg + ' · 进度已保留');
+    } else {
+      dlStatus('❌ 下载失败:' + msg);
+    }
   } finally {
     dlRunning = false;
     $('downloadBtn').disabled = false;
@@ -623,7 +777,29 @@ $('shareInput').addEventListener('input', updatePlatformBadge);
 $('parseBtn').addEventListener('click', parseShare);
 $('pageSel').addEventListener('change', loadBiliPlayurl);
 $('downloadBtn').addEventListener('click', startDownload);
-window.bili.onDlProgress(({ key, received, total }) => {
+$('retryBtn').addEventListener('click', () => {
+  if (tgLastMt && !dlRunning) runTelegramMtDownload(tgLastMt);
+});
+/* 队列区:事件委托，行是动态生成的 */
+const qlist = $('queueList');
+if (qlist) qlist.addEventListener('click', (e) => {
+  const btn = e.target && e.target.closest ? e.target.closest('[data-qact]') : null;
+  if (!btn) return;
+  const item = btn.closest('[data-qid]');
+  if (item) queueAction(item.dataset.qid, btn.dataset.qact);
+});
+const qclear = $('queueClearBtn');
+if (qclear) qclear.addEventListener('click', async () => {
+  if (!window.bili.queueClearDone) return;
+  await window.bili.queueClearDone();
+  await refreshQueue();
+});
+if (window.bili.onQueueUpdate) window.bili.onQueueUpdate((p) => {
+  if (p && Array.isArray(p.tasks)) { queueTasks = p.tasks; renderQueue(); }
+});
+window.bili.onDlProgress(({ key, taskId, received, total }) => {
+  /* 队列进度带身份证，只更新对应任务行，不碰上面的单任务进度条 */
+  if (key === 'queue' && taskId) { updateQueueProgress({ taskId, received, total }); return; }
   const pct = total ? Math.min(100, Math.round((received / total) * 100)) : 0;
   if (['cur:v', 'cur:a', 'dyv', 'dya', 'dyimg', 'wxv', 'apv', 'tgv', 'wximg'].includes(key)) setDlBar(pct);
 });
@@ -633,6 +809,37 @@ window.bili.onLoginSuccess((info) => setAccount(info));
 (async () => {
   const info = await window.bili.checkLogin();
   setAccount(info);
+  await refreshQueue();
+  /* 侧边栏导航：一次只显示一个工作区；记住上次停在哪个模块 */
+  const navMap = { download: 'navDownload', tglocal: 'navTglocal', wx: 'navWx', emoji: 'navEmoji' };
+  const viewMap = { download: 'viewDownload', tglocal: 'viewTglocal', wx: 'viewWx', emoji: 'viewEmoji' };
+  const cardMap = { tglocal: 'tgLocalCard', wx: 'wxCard', emoji: 'emojiCard' };
+  function switchView(name, remember) {
+    Object.keys(navMap).forEach((k) => {
+      const b = $(navMap[k]);
+      if (b) b.classList.toggle('active', k === name);
+    });
+    Object.keys(viewMap).forEach((k) => {
+      const v = $(viewMap[k]);
+      if (v) v.classList.toggle('hidden', k !== name);
+    });
+    /* 进模块就自动展开里面的折叠卡，不用再点一次标题 */
+    const card = $(cardMap[name] || '');
+    if (card) card.open = true;
+    if (remember !== false) {
+      try { if (window.localStorage) window.localStorage.setItem('activeView', name); } catch (_) { /* ignore */ }
+    }
+    /* 切到微信视频号时刷新一次状态，避免第一次进去是空的 */
+    if (name === 'wx' && window.bili.wxvStatus) window.bili.wxvStatus();
+  }
+  Object.keys(navMap).forEach((k) => {
+    const b = $(navMap[k]);
+    if (b) b.addEventListener('click', () => switchView(k));
+  });
+  try {
+    const saved = window.localStorage && window.localStorage.getItem('activeView');
+    if (saved && viewMap[saved]) switchView(saved, false);
+  } catch (_) { /* ignore */ }
   try {
     const ff = await window.bili.ffmpegCheck();
     if (!ff.ok) dlStatus('⚠️ 未找到 ffmpeg,B 站视频合并将失败');
@@ -1044,18 +1251,36 @@ async function wxScanDbKeys() {
   }
 }
 
+/* 一键启动:检查微信已退出 → 刷新 WebView 缓存(可恢复) → 启动捕获并自动装证书。
+   清缓存是把目录重命名进备份、不删文件;单独的重装/还原/卸载入口留在「高级工具」里。 */
 $('wxStartBtn').addEventListener('click', async () => {
-  $('wxStartBtn').disabled = true;
+  const btn = $('wxStartBtn');
+  btn.disabled = true;
   try {
+    wxStatusText('检查微信状态…');
+    const info = await window.bili.wxvCacheInfo();
+    if (!info || !info.ok) throw new Error('读取缓存状态失败');
+    if (info.running && info.running.length) {
+      wxStatusText('❌ 微信还在运行(' + info.running.join('、') + ')。请右键托盘彻底退出微信(必要时结束 WeChatAppEx.exe),再点一键启动。');
+      return;
+    }
+    if (info.targets && info.targets.length) {
+      wxStatusText('正在刷新微信 WebView 缓存(可恢复)…');
+      const cleared = await window.bili.wxvCacheClear();
+      if (!cleared || !cleared.ok) throw new Error((cleared && cleared.message) || '清缓存失败');
+      wxLogLine('[缓存] ' + (cleared.message || '已刷新'));
+    }
     wxStatusText('启动捕获代理…');
     const r = await window.bili.wxvStart();
     if (!r || !r.ok) throw new Error((r && r.message) || '启动失败');
     const cert = await window.bili.wxvInstallCert();
-    wxStatusText('✅ 捕获已启动(127.0.0.1:' + r.port + ')' + (cert && cert.ok ? ',证书已就绪' : ',证书未安装(可点「安装证书」重试)') + '。请完全退出微信并重新打开,然后打开视频号视频。');
+    wxStatusText('✅ 一键启动完成:缓存已刷新,捕获运行在 127.0.0.1:' + r.port +
+      (cert && cert.ok ? ',证书已就绪' : ',证书未装好(可在高级工具里重装)') +
+      '。现在重开微信,播放一个视频号视频即可。');
   } catch (e) {
-    wxStatusText('❌ 启动失败:' + ((e && e.message) || e));
+    wxStatusText('❌ 一键启动失败:' + ((e && e.message) || e));
   } finally {
-    $('wxStartBtn').disabled = false;
+    btn.disabled = false;
     refreshWxStatus();
   }
 });

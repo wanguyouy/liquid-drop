@@ -423,6 +423,7 @@ function readField(cur, f, out, parentTag) {
           arr.push(readObj(cur, t));
         } catch (e) {
           out._partial = (out._partial || []).concat(f.n);
+          out._vnError = out._vnError || ((e && e.message) || String(e));
           break;
         }
       }
@@ -551,25 +552,55 @@ async function fetchPost(opts) {
 
   /* 2) getMessages */
   if (!link.msgId) throw new Error('链接里没有帖子 ID');
-  const ids = Array.isArray(opts.msgIds) && opts.msgIds.length ? opts.msgIds : [link.msgId];
-  const getMsgs = () => Buffer.concat([
+  const explicitIds = Array.isArray(opts.msgIds) && opts.msgIds.length ? opts.msgIds : null;
+  const ids = explicitIds || [link.msgId];
+  const getMsgs = (want) => Buffer.concat([
     M.tlUInt(0xad8c9a23),
     M.tlUInt(0xf35aec28), M.tlLong(BigInt(channel.id)), M.tlLong(BigInt(channel.access_hash)),
-    M.tlInt(0x1cb5c415), M.tlInt(ids.length),
-    ...ids.map((id) => Buffer.concat([M.tlUInt(0xa676a322), M.tlInt(id)])),
+    M.tlInt(0x1cb5c415), M.tlInt(want.length),
+    ...want.map((id) => Buffer.concat([M.tlUInt(0xa676a322), M.tlInt(id)])),
   ]);
-  let msgsResp;
-  try {
-    msgsResp = await rpcWrap(c, wrapQuery(getMsgs()));
-  } catch (e) {
-    if ((e.rpc && e.rpc.code === 303) || /MIGRATE_/.test(e.message)) {
-      c = await handleMigrate(ses, e, proxy);
-      msgsResp = await rpcWrap(c, wrapQuery(getMsgs()));
-    } else throw e;
+  const rpcGetMsgs = async (want) => {
+    try {
+      return await rpcWrap(c, wrapQuery(getMsgs(want)));
+    } catch (e) {
+      if ((e.rpc && e.rpc.code === 303) || /MIGRATE_/.test(e.message)) {
+        c = await handleMigrate(ses, e, proxy);
+        return await rpcWrap(c, wrapQuery(getMsgs(want)));
+      }
+      throw e;
+    }
+  };
+  const readMsgs = (raw) => {
+    const x = new Cur(raw);
+    try {
+      const parsed = readObj(x, x.uint());
+      return (parsed && parsed.messages) || [];
+    } catch (e) {
+      return [];
+    }
+  };
+  let msgs = readMsgs(await rpcGetMsgs(ids));
+
+  /* 图文混帖:链接只指向其中一条,把前后紧挨着连发的媒体一起收进来。
+     一次请求太多 id 会让解码在 messageEmpty 处提前断掉,所以每 3 个一批。
+     任一扩展请求失败都只跳过那一批,原消息照常返回。 */
+  if (!explicitIds && link.msgId && opts.expand !== false) {
+    const around = await fetchAround(rpcGetMsgs, readMsgs, link.msgId);
+    const merged = msgs.concat(around.filter((m) => !msgs.some((x) => x.id === m.id)));
+    if (opts.debug) {
+      const anchor = merged.find((m) => String(m.id) === String(link.msgId));
+      const base = anchor ? Number(anchor.date) || 0 : 0;
+      console.error('[album] anchor=' + link.msgId + ' base=' + base + ' 周边=' + merged
+        .filter((m) => m && m.tag === C.message)
+        .map((m) => m.id + ':d' + ((Number(m.date) || 0) - base) + ':' + (m.media ? (m.media.tag === C.mediaPhoto ? 'photo' : 'doc') : 'none') + ':g' + String(m.grouped_id || '-'))
+        .join(' | '));
+    }
+    /* 1 秒:只并进「同秒连发」的邻居(实测同组图/视频间隔 0-1 秒),
+       而频道里隔 2 秒以上的下一条独立帖子不会被误卷进来。 */
+    const picked = pickRelatedMessages(merged, link.msgId, 1);
+    if (picked.length) msgs = picked;
   }
-  const cur2 = new Cur(msgsResp);
-  const resp = readObj(cur2, cur2.uint());
-  const msgs = (resp && resp.messages) || [];
   const items = [];
   for (const msg of msgs) {
     if (msg === null || msg.tag !== C.message) continue;
@@ -580,6 +611,74 @@ async function fetchPost(opts) {
     channel: { id: channel.id, title: channel.title || '', username: channel.username || '' },
     items,
   };
+}
+
+/* 按 id 逐条拉取锚点前后的消息。
+   必须一条一条请求:某些消息(带未补 schema 的 photo 尺寸)解析后会让读取偏移错位,
+   同一批里的后续消息就全读不出来。逐条请求彻底避开这个连锁反应,代价只是多几次往返。 */
+async function fetchAround(rpcGetMsgs, readMsgs, anchorId) {
+  const lo = Math.max(1, Number(anchorId) - 6);
+  const hi = Number(anchorId) + 6;
+  const out = [];
+  for (let id = lo; id <= hi; id += 1) {
+    try {
+      for (const m of readMsgs(await rpcGetMsgs([id]))) {
+        if (m && m.tag === C.message && !out.some((x) => x.id === m.id)) out.push(m);
+      }
+    } catch (_) { /* 单条失败不影响主流程 */ }
+  }
+  return out;
+}
+
+/* 挑出「同一条帖子」里的媒体消息。
+   频道里图+视频混排常常拆成多条消息:同 grouped_id 的 album,或相隔几秒的连发。
+   判据是「相邻间隔」而不是绝对时间窗口——从锚点向两侧走,只要挨着的时间差在 gap 内
+   就继续收,一遇到断档就停。这样不会像固定窗口那样把十几秒外的下一条帖子也卷进来。
+   锚点可能指向已删除的消息(服务器返回空),此时退化为「离它最近的那条媒体」。 */
+function pickRelatedMessages(msgs, anchorId, windowSec) {
+  const valid = (msgs || []).filter((m) => m && m.tag === C.message && m.media);
+  if (!valid.length) return valid;
+  const sorted = valid.slice().sort((a, b) => Number(a.id) - Number(b.id));
+  const gap = Math.max(1, Number(windowSec) || 8);
+  const MAX = 12;
+
+  let idx = sorted.findIndex((m) => String(m.id) === String(anchorId));
+  if (idx < 0) {
+    /* 链接指向的消息不存在:用 id 最接近的那条当锚点 */
+    const target = Number(anchorId) || 0;
+    let best = -1;
+    let bestDist = Infinity;
+    sorted.forEach((m, i) => {
+      const d = Math.abs(Number(m.id) - target);
+      if (d < bestDist) { bestDist = d; best = i; }
+    });
+    idx = best;
+  }
+  if (idx < 0) return [];
+
+  const t = (m) => Number(m.date) || 0;
+  const sameGroup = (a, b) => {
+    const ga = String(a.grouped_id || '');
+    return !!ga && ga === String(b.grouped_id || '');
+  };
+  const near = (a, b) => {
+    if (sameGroup(a, b)) return true;
+    const ta = t(a);
+    const tb = t(b);
+    if (!ta || !tb) return false;
+    return Math.abs(tb - ta) <= gap;
+  };
+
+  const picked = [sorted[idx]];
+  for (let i = idx - 1; i >= 0 && picked.length < MAX; i -= 1) {
+    if (!near(sorted[i], picked[0])) break;
+    picked.unshift(sorted[i]);
+  }
+  for (let i = idx + 1; i < sorted.length && picked.length < MAX; i += 1) {
+    if (!near(sorted[i], picked[picked.length - 1])) break;
+    picked.push(sorted[i]);
+  }
+  return picked;
 }
 
 /* 从 message 提取媒体元数据 */
@@ -640,20 +739,56 @@ function extractMedia(msg) {
 }
 
 /* 下载一个媒体。带 opts.dest 时分块直写磁盘（大文件不攒内存），
- * 返回 { bytes }；否则攒 Buffer 返回（小文件兼容旧用法）。 */
+ * 返回 { bytes, resumedFrom, downloaded }；否则攒 Buffer 返回（小文件兼容旧用法）。
+ * 断点续传：给 startOffset > 0 时以追加模式打开目标文件，从该字节位置继续拉。 */
 async function downloadMedia(opts) {
   const ses = tgs.readSession();
   if (!ses || !ses.ok) throw new Error('读不到 tdata 会话');
-  const proxy = opts.proxy === undefined ? tf.resolveProxy({}) : opts.proxy;
+  const proxyList = (() => {
+    if (opts.proxy !== undefined) return opts.proxy ? [opts.proxy] : [null];
+    const p = tf.resolveProxy({});
+    /* 代理开着优先走代理；代理没开/连不上时还有直连这条备用路 */
+    return p ? [p, null] : [null];
+  })();
   const media = opts.media;
   if (!media) throw new Error('缺 media');
-  const stream = opts.dest ? fs.createWriteStream(opts.dest) : null;
+  const sessionKey = (p) => media.dcId + '|' + (p ? p.host + ':' + p.port + (p.auth ? '@' : '') : 'direct');
+  const resumedFrom = Math.max(0, Number(opts.startOffset) || 0);
+  if (opts.dest && resumedFrom > 0) {
+    let st;
+    try { st = fs.statSync(opts.dest); } catch (e) { throw new Error('续传文件已不在:' + opts.dest); }
+    if (st.size !== resumedFrom) throw new Error('续传位置不一致（文件 ' + st.size + ' / 预期 ' + resumedFrom + '）');
+  }
+  const stream = opts.dest ? fs.createWriteStream(opts.dest, { flags: resumedFrom ? 'a' : 'w' }) : null;
   let streamErr = null;
   if (stream) stream.on('error', (e) => { streamErr = e; });
 
-  let c = dcCache.get(media.dcId) || getSession(ses, media.dcId, proxy);
-  dcCache.set(media.dcId, c);
-  await ensureConnected(c);
+  const makeSession = (p) => {
+    const key = sessionKey(p);
+    let s = dcCache.get(key);
+    if (!s) { s = getSession(ses, media.dcId, p); dcCache.set(key, s); }
+    return s;
+  };
+  let proxyIdx = 0;
+  let c = null;
+  let connectErr = null;
+  for (let i = 0; i < proxyList.length; i += 1) {
+    const candidate = makeSession(proxyList[i]);
+    try {
+      await ensureConnected(candidate);
+      c = candidate;
+      proxyIdx = i;
+      break;
+    } catch (e) {
+      connectErr = e;
+      dcCache.delete(sessionKey(proxyList[i]));
+      if (typeof opts.onLog === 'function' && i + 1 < proxyList.length) {
+        try { opts.onLog('代理连不上，改用直连'); } catch (_) { /* ignore */ }
+      }
+      try { candidate.close(); } catch (_) { /* ignore */ }
+    }
+  }
+  if (!c) throw connectErr || new Error('连不上 Telegram DC');
 
   const location = media.kind === 'document'
     ? Buffer.concat([
@@ -668,28 +803,64 @@ async function downloadMedia(opts) {
     ]);
   const CH = 1048576;
   const parts = [];
-  let offset = 0;
+  let offset = resumedFrom;
+  const chunkRetries = Math.max(0, Number(opts.chunkRetries === undefined ? 2 : opts.chunkRetries));
+  const requestTimeout = Math.max(5000, Number(opts.requestTimeout) || 60000);
   for (;;) {
     let chunkResp;
-    try {
-      chunkResp = await rpcWrap(c, wrapQuery(Buffer.concat([
-        M.tlUInt(0xbe5335be), M.tlInt(0),
-        location, M.tlLong(BigInt(offset)), M.tlInt(CH),
-      ])));
-    } catch (e) {
-      if ((e.rpc && e.rpc.code === 303) || /MIGRATE_/.test(e.message)) {
-        c = await handleMigrate(ses, e, proxy, media.dcId);
-        await ensureConnected(c);
-        continue;
+    let retryLeft = chunkRetries;
+    for (;;) {
+      c.requestTimeout = requestTimeout; // 1MB 块放宽到 60s,跨 DC 换来的新会话也能吃到
+      try {
+        chunkResp = await rpcWrap(c, wrapQuery(Buffer.concat([
+          M.tlUInt(0xbe5335be), M.tlInt(0),
+          location, M.tlLong(BigInt(offset)), M.tlInt(CH),
+        ])));
+        break;
+      } catch (e) {
+        if ((e.rpc && e.rpc.code === 303) || /MIGRATE_/.test(e.message)) {
+          c = await handleMigrate(ses, e, proxyList[proxyIdx], media.dcId);
+          // 迁移后的会话由 migrate() 按目标 DC 缓存，这里别再用原 dcId 覆写
+          await ensureConnected(c);
+          continue;
+        }
+        /* 授权/引用类错误重试没意义，直接失败；网络抖动则重试当前 1MB 块。
+           重试只发生在写盘之前，所以不会产生重复字节。 */
+        const msg = String((e && e.message) || e);
+        const fatal = (e && e.rpc && e.rpc.code >= 400 && e.rpc.code < 500 && e.rpc.code !== 429)
+          || /AUTH_KEY|SESSION_|FILE_REFERENCE|INPUT_|PEER_/.test(msg);
+        if (fatal || retryLeft <= 0) throw e;
+        retryLeft -= 1;
+        const connBad = !e.rpc && /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|连接|超时|socket|hang up/i.test(msg);
+        if (connBad && proxyList.length > 1) {
+          /* 代理没开/半死：换另一条路（代理 ↔ 直连），别再敲同一扇门 */
+          dcCache.delete(sessionKey(proxyList[proxyIdx]));
+          try { c.close(); } catch (_) { /* ignore */ }
+          proxyIdx = (proxyIdx + 1) % proxyList.length;
+          c = makeSession(proxyList[proxyIdx]);
+          if (typeof opts.onLog === 'function') {
+            try { opts.onLog('线路不通，改用' + (proxyList[proxyIdx] ? '代理' : '直连') + '重试 @' + offset); } catch (_) { /* ignore */ }
+          }
+          try { await ensureConnected(c); } catch (_) { /* 下一轮 rpc 会再抛 */ }
+        } else {
+          /* 超时会被 transport 层标记连接作废;这里真的重连后再重试当前块。 */
+          try { await ensureConnected(c); } catch (_) { /* 下一轮 rpc 会再抛 */ }
+        }
+        await new Promise((r) => setTimeout(r, 300 * (chunkRetries - retryLeft)));
       }
-      throw e;
     }
     const cur = new Cur(chunkResp);
     const resp = readObj(cur, cur.uint());
     if (resp.tag === C.uploadFileCdnRedirect) throw new Error('CDN 重定向暂不支持');
     if (resp.tag !== C.uploadFile) throw new Error('意外的 getFile 响应 0x' + resp.tag.toString(16));
     const data = Buffer.from(resp.bytes, 'hex');
-    if (!data.length) break;
+    if (!data.length) {
+      /* 别把没下完的 .part 改名成"完成"文件——宁可报错留给下次续传 */
+      if (media.size && offset < media.size) {
+        throw new Error('服务器提前返回空数据 @' + offset + '/' + media.size + '，进度已保留');
+      }
+      break;
+    }
     if (stream) {
       if (!stream.write(data)) {
         await new Promise((res) => stream.once('drain', res));
@@ -709,9 +880,9 @@ async function downloadMedia(opts) {
   if (stream) {
     await new Promise((res) => stream.end(res));
     if (streamErr) throw streamErr;
-    return { bytes: offset };
+    return { bytes: offset, resumedFrom: resumedFrom, downloaded: offset - resumedFrom };
   }
   return Buffer.concat(parts);
 }
 
-module.exports = { parseLink, fetchPost, downloadMedia, extractMedia, C, S, Cur, readObj };
+module.exports = { parseLink, fetchPost, downloadMedia, extractMedia, pickRelatedMessages, C, S, Cur, readObj };
