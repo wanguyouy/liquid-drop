@@ -94,4 +94,9 @@ contextBridge.exposeInMainWorld('bili', {
   onEmojiLog: (cb) => ipcRenderer.on('emoji:log', (_e, p) => cb(p && p.msg)),
   onEmojiProgress: (cb) => ipcRenderer.on('emoji:progress', (_e, p) => cb(p)),
   onEmojiDone: (cb) => ipcRenderer.on('emoji:done', (_e, p) => cb(p)),
+  /* 云更新(Gitee Release) */
+  updateCheck: () => ipcRenderer.invoke('update:check'),
+  updateDownload: (version) => ipcRenderer.invoke('update:download', version),
+  updateInstall: () => ipcRenderer.invoke('update:install'),
+  onUpdateProgress: (cb) => ipcRenderer.on('update:progress', (_e, p) => cb(p)),
 });

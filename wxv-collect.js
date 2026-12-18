@@ -679,7 +679,8 @@ function wxvShutdown() {
  * 视频号 SPA 的 HTML / JS 一旦命中 WebView 磁盘缓存,浏览器不会发任何网络请求,
  * 代理既看不到 HTML 也无法注入 feed 桥,更看不到 feed CGI。此时日志只剩
  * emoji PNG、/mp/jsmonitor、/web/report-perf,「HTML注入 / JS改写 / Feed」恒为 0。
- * wechatVideoDownload 2.8 的说明书要求「先退出微信 → 点删除缓存」就是这个原因。
+ * 但微信运行中也可以先启动捕获(证书/代理对新请求生效,靠 worker 注入和本地 key 恢复)。
+ * 手动清缓存时需要退出微信:目录被占用会失败。
  *
  * 这里做成「可恢复」:只把 Cache / Code Cache / Service Worker 三个目录重命名进
  * _wxv_bak_<时间戳> 备份目录,绝不删除任何文件;微信进程还在运行时一律拒绝,

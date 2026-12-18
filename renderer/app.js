@@ -770,7 +770,109 @@ async function startDyImageDownload() {
   }
 }
 
+/* ---------- 云更新(Gitee Release) ---------- */
+let updateInfo = null;
+let updateDownloaded = false;
+
+function setUpdateStatus(text, tone) {
+  const el = $('updateStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'side-update' + (text && tone ? ' ' + tone : '') + (text ? '' : ' hidden');
+}
+
+async function checkUpdate(manual) {
+  if (!window.bili.updateCheck) return;
+  const btn = $('checkUpdateBtn');
+  if (btn) btn.disabled = true;
+  if (manual) setUpdateStatus('正在检查更新…', '');
+  try {
+    const r = await window.bili.updateCheck();
+    if (!r || !r.ok) {
+      if (manual) setUpdateStatus('检查失败：' + ((r && r.message) || '无响应'), 'err');
+      return;
+    }
+    if (r.updateAvailable) {
+      updateInfo = r;
+      updateDownloaded = false;
+      setUpdateStatus('发现新版本 v' + r.latestVersion + '（当前 v' + r.currentVersion + '）', 'new');
+      const ib = $('installUpdateBtn');
+      if (ib) {
+        ib.classList.remove('hidden');
+        ib.disabled = false;
+        ib.textContent = '下载并安装 v' + r.latestVersion;
+      }
+    } else {
+      updateInfo = null;
+      updateDownloaded = false;
+      const ib = $('installUpdateBtn');
+      if (ib) {
+        ib.classList.add('hidden');
+        ib.disabled = false;
+      }
+      if (manual) setUpdateStatus('已是最新版本 v' + r.currentVersion, 'ok');
+    }
+  } catch (e) {
+    if (manual) setUpdateStatus('检查失败：' + ((e && e.message) || e), 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function installUpdate() {
+  if (!updateInfo) return;
+  const ib = $('installUpdateBtn');
+  const version = updateInfo.latestVersion;
+  if (!updateDownloaded) {
+    if (!window.bili.updateDownload) return;
+    if (ib) ib.disabled = true;
+    setUpdateStatus('正在下载 v' + version + '…', 'new');
+    try {
+      const r = await window.bili.updateDownload(version);
+      if (!r || !r.ok) {
+        setUpdateStatus('下载失败：' + ((r && r.message) || '未知错误'), 'err');
+        if (ib) ib.disabled = false;
+        return;
+      }
+      updateDownloaded = true;
+      if (ib) {
+        ib.textContent = '安装更新 v' + version;
+        ib.disabled = false;
+      }
+      setUpdateStatus('v' + version + ' 下载完成', 'ok');
+    } catch (e) {
+      setUpdateStatus('下载失败：' + ((e && e.message) || e), 'err');
+      if (ib) ib.disabled = false;
+      return;
+    }
+  }
+  if (!updateDownloaded || !window.bili.updateInstall) return;
+  if (!window.confirm('安装 v' + version + ' 将关闭 Liquid Drop 并启动安装程序，继续吗？')) return;
+  if (ib) ib.disabled = true;
+  try {
+    const r = await window.bili.updateInstall();
+    if (!r || !r.ok) {
+      setUpdateStatus('安装失败：' + ((r && r.message) || '未知错误'), 'err');
+      if (ib) ib.disabled = false;
+      return;
+    }
+    setUpdateStatus('正在启动安装程序…', 'ok');
+  } catch (e) {
+    setUpdateStatus('安装失败：' + ((e && e.message) || e), 'err');
+    if (ib) ib.disabled = false;
+  }
+}
+
 /* ---------- 绑定 ---------- */
+const updateCheckBtn = $('checkUpdateBtn');
+if (updateCheckBtn) updateCheckBtn.addEventListener('click', () => checkUpdate(true));
+const updateInstallBtn = $('installUpdateBtn');
+if (updateInstallBtn) updateInstallBtn.addEventListener('click', installUpdate);
+if (window.bili.onUpdateProgress) window.bili.onUpdateProgress((p) => {
+  if (!p || updateDownloaded || !updateInfo || String(p.version) !== String(updateInfo.latestVersion)) return;
+  const label = p.total ? p.percent + '%' : fmtSize(p.received || 0);
+  setUpdateStatus('正在下载 v' + updateInfo.latestVersion + '… ' + label, 'new');
+});
 $('openUnfollowBtn').addEventListener('click', () => window.bili.openUnfollow());
 $('loginChipBtn').addEventListener('click', () => window.bili.startLogin());
 $('shareInput').addEventListener('input', updatePlatformBadge);
@@ -846,6 +948,7 @@ window.bili.onLoginSuccess((info) => setAccount(info));
   } catch (e) {
     /* ignore */
   }
+  checkUpdate(false);
 })();
 
 /* ---------- 微信视频号(捕获 feed + 下载解密) ---------- */
@@ -959,9 +1062,9 @@ function renderWxFeeds() {
   const stats = '<div class="muted">已捕获 ' + wxCaptureCount + ' 个分片 · 重建出 ' + wxStreams.length + ' 个视频流</div>';
   let diagHint = '';
   if (!wxPageSeen) {
-    diagHint = '（页面 0 请求 = 命中磁盘缓存，先清缓存再彻底重开微信）';
+    diagHint = '（页面 0 请求 = 微信命中了磁盘缓存；退出微信后用高级工具「清 WebView 缓存」再重开即可）';
   } else if (!wxWorkerInject) {
-    diagHint = '（worker 走了旧缓存，再清一次缓存并重开微信）';
+    diagHint = '（worker 走了旧缓存；退出微信后用高级工具「清 WebView 缓存」再重开即可）';
   } else if (!keyCount) {
     diagHint = '（worker 已注入，播放一个视频即可拿到 key）';
   }
@@ -1251,20 +1354,21 @@ async function wxScanDbKeys() {
   }
 }
 
-/* 一键启动:检查微信已退出 → 刷新 WebView 缓存(可恢复) → 启动捕获并自动装证书。
-   清缓存是把目录重命名进备份、不删文件;单独的重装/还原/卸载入口留在「高级工具」里。 */
+/* 一键启动:微信未运行时顺带刷新 WebView 缓存(可恢复) → 启动捕获并自动装证书。
+   微信运行中也可直接启动;缓存清理需要退出微信,运行中跳过,交给 worker 注入/本地 key 恢复。 */
 $('wxStartBtn').addEventListener('click', async () => {
   const btn = $('wxStartBtn');
   btn.disabled = true;
   try {
     wxStatusText('检查微信状态…');
-    const info = await window.bili.wxvCacheInfo();
-    if (!info || !info.ok) throw new Error('读取缓存状态失败');
-    if (info.running && info.running.length) {
-      wxStatusText('❌ 微信还在运行(' + info.running.join('、') + ')。请右键托盘彻底退出微信(必要时结束 WeChatAppEx.exe),再点一键启动。');
-      return;
-    }
-    if (info.targets && info.targets.length) {
+    let info = null;
+    try { info = await window.bili.wxvCacheInfo(); } catch (e) { info = null; }
+    const running = !!(info && info.ok && info.running && info.running.length);
+    let runningNote = '';
+    if (running) {
+      runningNote = '微信正在运行(' + info.running.join('、') + ')，已跳过缓存清理';
+      wxLogLine('[缓存] ' + runningNote);
+    } else if (info && info.ok && info.targets && info.targets.length) {
       wxStatusText('正在刷新微信 WebView 缓存(可恢复)…');
       const cleared = await window.bili.wxvCacheClear();
       if (!cleared || !cleared.ok) throw new Error((cleared && cleared.message) || '清缓存失败');
@@ -1274,9 +1378,11 @@ $('wxStartBtn').addEventListener('click', async () => {
     const r = await window.bili.wxvStart();
     if (!r || !r.ok) throw new Error((r && r.message) || '启动失败');
     const cert = await window.bili.wxvInstallCert();
-    wxStatusText('✅ 一键启动完成:缓存已刷新,捕获运行在 127.0.0.1:' + r.port +
+    wxStatusText('✅ 一键启动完成:捕获运行在 127.0.0.1:' + r.port +
       (cert && cert.ok ? ',证书已就绪' : ',证书未装好(可在高级工具里重装)') +
-      '。现在重开微信,播放一个视频号视频即可。');
+      (running
+        ? '。' + runningNote + '；请在微信里重新打开视频号并播放视频（无需退出微信）。'
+        : '。缓存已刷新，现在重开微信，播放一个视频号视频即可。'));
   } catch (e) {
     wxStatusText('❌ 一键启动失败:' + ((e && e.message) || e));
   } finally {
@@ -1319,7 +1425,7 @@ $('wxCacheInfoBtn').addEventListener('click', async () => {
     if (!i || !i.ok) { wxStatusText('缓存诊断失败'); return; }
     wxStatusText('【缓存诊断】目录 ' + i.root + (i.exists ? '(存在)' : '(未找到)') +
       ' ｜ 可清理子目录 ' + i.targets.length + ' 个：' + (i.targets.slice(0, 6).join('、') || '无') + (i.targets.length > 6 ? ' …' : '') +
-      ' ｜ 微信进程：' + (i.running.length ? '仍在运行(' + i.running.join('、') + ')，请先彻底退出' : '已全部退出 ✔') +
+      ' ｜ 微信进程：' + (i.running.length ? '仍在运行(' + i.running.join('、') + ')，可直接启动捕获；清理/还原缓存前需先退出' : '已全部退出 ✔') +
       ' ｜ 备份：' + (i.backups.length ? i.backups[0] : '无') +
       ' ｜ 本轮页面/JS 请求 ' + i.pageSeen + ' 次' + (i.pageSeen ? '' : '(0 次 = 页面命中磁盘缓存，需要清理)') +
       ' ｜ 日志：' + (i.logPath || '(未落盘)'));

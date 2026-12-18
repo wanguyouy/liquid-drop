@@ -409,6 +409,8 @@ function makeBili(log) {
     onLoginSuccess: noop,
     onWxvCaptured: noop, onWxvLog: noop, onWxvStatus: noop, onWxvFeed: noop,
     onEmojiLog: noop, onEmojiProgress: noop, onEmojiDone: noop,
+    updateCheck: () => ok({ ok: true, updateAvailable: false, currentVersion: '1.0.1' }),
+    onUpdateProgress: (cb) => { log.updateProgress = cb; },
   };
 }
 
@@ -422,10 +424,11 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async function main() {
   const doc = createDocument(path.join(R, 'index.html'));
-  const log = { thumb: 0, export: 0, lastExport: null, progress: null, wxDownload: 0, lastWx: null, wxSteps: [] };
+  const log = { thumb: 0, export: 0, lastExport: null, progress: null, wxDownload: 0, lastWx: null, wxSteps: [], confirmResult: true };
   const sandbox = {
     document: doc,
     console,
+    confirm: () => log.confirmResult !== false,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -669,17 +672,54 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   await wait(20);
   check('能切回下载视图', viewShown('download') && !viewShown('wx'));
 
-  /* 14. 视频号一键启动:检查微信 → 清缓存 → 启动捕获 → 自动装证书 */
+  /* 14. 视频号一键启动:微信未运行时清缓存 → 启动捕获 → 自动装证书 */
   evalIn("document.getElementById('navWx').click()");
   await wait(20);
   evalIn("document.getElementById('wxStartBtn').click()");
   await wait(40);
   check('一键启动串起清缓存+捕获+装证书',
     log.wxSteps.join('>') === 'info>clear>start>cert', log.wxSteps.join('>'));
-  check('一键启动后提示重开微信播放',
+  check('微信未运行时提示重开微信播放',
     /重开微信/.test(st('wxStatus')), st('wxStatus').slice(0, 100));
   check('高级工具默认收起',
     evalIn("!document.getElementById('wxAdvanced').open"));
+
+  /* 15. 微信运行中也能一键启动:不清缓存,直接启动捕获并装证书 */
+  sandbox.window.bili.wxvCacheInfo = () => {
+    log.wxSteps = (log.wxSteps || []).concat('info');
+    return ok({ ok: true, running: ['Weixin.exe', 'WeChatAppEx.exe'], targets: ['a/Code Cache'], backups: [], pageSeen: 0 });
+  };
+  log.wxSteps = [];
+  evalIn("document.getElementById('wxStartBtn').click()");
+  await wait(40);
+  check('微信运行中一键启动不拒绝、跳过清缓存',
+    log.wxSteps.join('>') === 'info>start>cert', log.wxSteps.join('>'));
+  check('运行中启动成功并说明已跳过缓存清理',
+    /一键启动完成/.test(st('wxStatus')) && /跳过缓存清理/.test(st('wxStatus')) && !/失败/.test(st('wxStatus')), st('wxStatus').slice(0, 140));
+
+  /* 16. 云更新:检查到新版本 → 下载 → 确认后安装 */
+  sandbox.window.bili.updateCheck = () => ok({
+    ok: true, updateAvailable: true, currentVersion: '1.0.1', latestVersion: '1.0.2',
+    releaseName: 'Liquid Drop v1.0.2', asset: { name: 'Liquid Drop Setup 1.0.2.exe', url: 'https://gitee.com/x.exe', size: 100 },
+  });
+  evalIn("document.getElementById('checkUpdateBtn').click()");
+  await wait(40);
+  check('检查到新版本后显示安装按钮',
+    !has('installUpdateBtn', 'hidden') && /发现新版本 v1\.0\.2/.test(st('updateStatus')) && /下载并安装 v1\.0\.2/.test(st('installUpdateBtn')),
+    st('updateStatus'));
+  sandbox.window.bili.updateDownload = (v) => { log.updateDownloadVersion = v; return ok({ ok: true, path: 'C:/tmp/setup.exe', bytes: 100 }); };
+  sandbox.window.bili.updateInstall = () => { log.updateInstalled = true; return ok({ ok: true, version: '1.0.2' }); };
+  evalIn("document.getElementById('installUpdateBtn').click()");
+  await wait(50);
+  check('点击安装会下载并确认后调用安装接口',
+    log.updateDownloadVersion === '1.0.2' && log.updateInstalled === true && /启动安装程序/.test(st('updateStatus')),
+    st('updateStatus'));
+  sandbox.window.bili.updateCheck = () => ok({ ok: true, updateAvailable: false, currentVersion: '1.0.2' });
+  evalIn("document.getElementById('checkUpdateBtn').click()");
+  await wait(40);
+  check('已是最新版本时隐藏安装按钮并提示',
+    has('installUpdateBtn', 'hidden') && /已是最新版本 v1\.0\.2/.test(st('updateStatus')),
+    st('updateStatus'));
 
   const failed = checks.filter((c) => !c.pass).length;
   const out = path.join(__dirname, 'result.json');

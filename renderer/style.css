@@ -202,6 +202,10 @@ body {
   display: flex; flex-direction: column; gap: 9px;
 }
 .side-btn { width: 100%; }
+.side-update { font-size: 11px; line-height: 1.45; color: #8891a2; padding: 0 2px; word-break: break-word; }
+.side-update.new { color: #2f7de1; }
+.side-update.ok { color: #2f9e6b; }
+.side-update.err { color: #d4574e; }
 .side-account { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 4px 2px; }
 .side-account img { width: 26px; height: 26px; border-radius: 50%; box-shadow: var(--rim); }
 .app-body { flex: 1; min-width: 0; }

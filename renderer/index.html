@@ -31,6 +31,9 @@
         <button id="navEmoji" class="nav-item" data-view="emoji"><span class="nav-ico">★</span>表情包导出</button>
       </nav>
       <div class="side-foot">
+        <button id="checkUpdateBtn" class="btn ghost small side-btn" title="从 Gitee Release 检查新版本">检查更新</button>
+        <button id="installUpdateBtn" class="btn primary small side-btn hidden">安装更新</button>
+        <div id="updateStatus" class="side-update hidden"></div>
         <button id="openUnfollowBtn" class="btn ghost small side-btn" title="打开批量取关窗口">批量取关</button>
         <button id="loginChipBtn" class="btn ghost small side-btn hidden">登录 B 站</button>
         <div id="account" class="side-account hidden">
@@ -138,7 +141,7 @@
         <span class="step step-blue">⬇</span><h2>微信视频号下载</h2>
         <span class="badge-soft">实验 · 直存原始流</span>
       </summary>
-      <div class="muted">退出微信 → 点「一键启动」→ 重开微信播放视频。清缓存 / 装证书 / 补 key 全部自动完成。</div>
+      <div class="muted">微信运行中也能直接点「一键启动」→ 重新打开视频号播放视频。证书自动安装；微信未运行时会顺带刷新 WebView 缓存。</div>
       <div class="row" style="margin-top:12px">
         <button id="wxStartBtn" class="btn primary">🚀 一键启动</button>
         <button id="wxStopBtn" class="btn ghost hidden">停止捕获</button>

@@ -18,6 +18,7 @@ const crypto = require('crypto');
 const https = require('https');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
+const updater = require('./updater');
 
 // —— 绿色版便携支持 ——
 // 打包版(isPackaged)把 userData 重定向到 exe 同目录的 data/，实现“解压即用、数据随身”；
@@ -961,12 +962,12 @@ async function dyFetchWork(id, kind) {
     // 接口彻底没结果时,再从渲染好的页面里捞大图(图集专用兜底)
     if (!domTried && !dyCapImages.length && waited > 12000) {
       domTried = true;
-      const doms = await dyDomImages();
+      const doms = (await dyDomImages()).filter(function (u) { return !dyImages.isWatermarkUrl(u); });
       if (doms.length) {
         dyCapImages = doms.map(function (u) { return [u]; });
-        dyVideoLog('DOM 兜底抓到 ' + doms.length + ' 张图(可能是展示图/带水印)');
+        dyVideoLog('DOM 兜底抓到 ' + doms.length + ' 张干净图');
       } else {
-        dyVideoLog('DOM 兜底没找到大图');
+        dyVideoLog('DOM 兜底没找到无水印大图');
       }
     }
     // DOM 兜底已经捞到图了,就别再去开另一种页面
@@ -1832,6 +1833,66 @@ ipcMain.handle('emoji:stop', () => {
   sendToMain('emoji:log', { msg: '已停止' });
   sendToMain('emoji:done', { ok: false, stopped: true, message: '已手动停止' });
   return { ok: true };
+});
+
+/* ---------- Gitee 云更新 ---------- */
+let updateInfo = null;
+let downloadedUpdate = null;
+
+ipcMain.handle('update:check', async () => {
+  const r = await updater.checkForUpdates({ currentVersion: app.getVersion() });
+  updateInfo = r.ok && r.updateAvailable ? r : null;
+  return r;
+});
+
+ipcMain.handle('update:download', async (_e, version) => {
+  try {
+    let info = updateInfo;
+    if (!info || !info.updateAvailable) {
+      const c = await updater.checkForUpdates({ currentVersion: app.getVersion() });
+      if (!c.ok) return c;
+      if (!c.updateAvailable) return { ok: false, message: '当前已是最新版本' };
+      updateInfo = c;
+      info = c;
+    }
+    if (version && String(version) !== String(info.latestVersion)) {
+      return { ok: false, message: '版本信息已变化，请重新检查更新' };
+    }
+    const destDir = path.join(app.getPath('temp'), 'liquid-drop-update');
+    const r = await updater.downloadInstaller({
+      url: info.asset.url,
+      destDir: destDir,
+      filename: info.asset.name,
+      expectedSize: info.asset.size,
+      onProgress: (p) => sendToMain('update:progress', {
+        version: info.latestVersion,
+        received: p.received,
+        total: p.total,
+        percent: p.percent,
+      }),
+    });
+    if (r.ok) downloadedUpdate = { version: info.latestVersion, path: r.path, bytes: r.bytes, filename: r.filename };
+    return r;
+  } catch (e) {
+    return { ok: false, message: (e && e.message) || String(e) };
+  }
+});
+
+ipcMain.handle('update:install', async () => {
+  try {
+    if (!downloadedUpdate) return { ok: false, message: '还没有下载更新包' };
+    if (!fs.existsSync(downloadedUpdate.path)) {
+      downloadedUpdate = null;
+      return { ok: false, message: '更新包已不存在，请重新下载' };
+    }
+    const r = updater.launchInstaller(downloadedUpdate.path);
+    if (!r.ok) return r;
+    const version = downloadedUpdate.version;
+    setTimeout(() => { try { app.quit(); } catch (e) { /* ignore */ } }, 400);
+    return { ok: true, version: version };
+  } catch (e) {
+    return { ok: false, message: (e && e.message) || String(e) };
+  }
 });
 
 /* ---------- 排障自检 ----------

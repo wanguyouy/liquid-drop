@@ -10,6 +10,7 @@
 - **B 站批量取关**：应用内登录，读取关注列表，支持保留名单、二次确认、进度日志、失败重试和风控暂停。
 - **微信视频号**：通过本地代理捕获并下载视频（实验功能）。
 - **微信表情包导出**：导出收藏的自定义表情，支持跳过已存在文件、断点续跑和从本地 zip 安装工具。
+- **云更新**：通过公开 Gitee Release 仓库 `wdagr/liquid-drop-releases` 检查并下载新版本安装包，侧边栏「检查更新」即可。
 
 ## 运行
 
@@ -27,6 +28,18 @@ npm run pack   # 免安装目录：dist/win-unpacked
 npm run dist   # NSIS 安装包
 ```
 
+## 发布云更新
+
+应用端只访问公开 Release，不内置任何令牌。发布新版本：
+
+```bash
+# 1. 修改 package.json 的 version，例如 1.0.2
+npm run dist
+GITEE_TOKEN=xxx npm run release:gitee
+```
+
+令牌仅从环境变量 `GITEE_TOKEN` 读取，不会写入仓库或安装包。
+
 ## 说明
 
 - B 站高清视频需要在应用内登录。
@@ -39,6 +52,8 @@ npm run dist   # NSIS 安装包
 
 - `main.js`：Electron 主进程与 IPC
 - `preload.js`：渲染进程受控接口
+- `updater.js`：Gitee Release 云更新检查、下载与安装
+- `scripts/release-gitee.js`：打包后发布安装包到 Gitee Release
 - `renderer/`：界面与交互
 - `download-queue.js`：下载队列
 - `telegram-*.js`：Telegram 解析、下载与缓存恢复

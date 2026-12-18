@@ -3,7 +3,7 @@
  *
  * 视频作品的数据在 aweme.video.play_addr,图集作品则没有可用视频,
  * 图片在 aweme.images[] / aweme.image_post_info.images[] 里,每张可能带
- * 多份镜像地址(download_url_list 无水印 / display_image 展示图 / url_list / 缩略图)。
+ * 多份镜像地址(url_list 原图 / download_url_list 常带水印 / display_image / 缩略图)。
  *
  * 本模块只做纯逻辑,不依赖 electron:
  *   fromAweme(aweme) -> [[url, url...], ...]   每张图的候选地址(按质量排序)
@@ -17,14 +17,17 @@ const path = require('path');
 
 const IMG_MAX = 200; // 图文最多见过 30 多张,留足余量但防止异常数据刷爆
 
-/* 候选地址排序:优先【不带水印】,再看格式。
-   实测 aweme/post 里的图文,download_url_list 指向的正是
-   tplv-dy-water-v2(带抖音水印),而 url_list 里的 tplv-dy-aweme-images
-   才是干净图 —— 所以不能只按列表顺序取,必须按水印标记排。 */
+/* 实测分享页/接口里 download_url_list 指向 tplv-dy-lqen-new-water(带水印),
+   url_list 才是干净原图;水印标记可能在文件名中段,不能只匹配前缀。 */
+function isWatermarkUrl(u) {
+  const p = String(u || '').split('?')[0].toLowerCase();
+  return /(?:^|[-_~:.\/])water(?:mark)?(?:[-_~:.\/]|\d|$)/.test(p) || /dy-water|water-?v\d/.test(p);
+}
+
+/* 候选地址排序:优先【不带水印】,再看格式。 */
 function cmpCandidate(a, b) {
-  const water = (u) => (/dy-water|water-?v\d|watermark/i.test(u) ? 1 : 0);
   const jpg = (u) => (/\.jpe?g(\?|$)/i.test(u) ? 1 : 0);
-  return (water(a) - water(b)) || (jpg(b) - jpg(a));
+  return (Number(isWatermarkUrl(a)) - Number(isWatermarkUrl(b))) || (jpg(b) - jpg(a));
 }
 
 /* 把一个图片节点上的可用地址收集起来,并让 jpeg 排在前面
@@ -51,10 +54,10 @@ function pickUrls(node) {
 function urlsOfItem(it) {
   if (!it) return [];
   const groups = [
-    it.download_url_list, // 无水印下载地址
-    it.display_image && it.display_image.url_list, // 展示图
-    it.url_list,
-    it.owner_watermark_image && it.owner_watermark_image.url_list, // 带水印(兜底)
+    it.url_list, // 干净原图
+    it.download_url_list, // 名字叫下载,实际经常带水印
+    it.display_image && it.display_image.url_list,
+    it.owner_watermark_image && it.owner_watermark_image.url_list,
     it.thumbnail && it.thumbnail.url_list,
   ];
   const out = [];
@@ -67,29 +70,33 @@ function urlsOfItem(it) {
   return out.sort(cmpCandidate); // sort 稳定,去水印的排最前
 }
 
-/* 从 aweme 详情里取出所有图片;视频作品返回空数组
-   优先 aweme.images —— 它才带 download_url_list(无水印原图),
-   image_post_info.images 里多为带水印的 display_image,只作兜底。 */
+/* 从 aweme 详情里取出所有图片;视频作品返回空数组。
+   aweme.images 与 image_post_info.images 可能各缺一部分字段,按 uri 合并候选地址。 */
 function fromAweme(aweme) {
   if (!aweme) return [];
+  const primary = Array.isArray(aweme.images) ? aweme.images : [];
   const post = aweme.image_post_info && aweme.image_post_info.images;
-  const list = Array.isArray(aweme.images) && aweme.images.length
-    ? aweme.images
-    : (Array.isArray(post) ? post : []);
-  const out = [];
-  const seen = new Set();
-  for (const it of list) {
-    if (!it || typeof it !== 'object') continue;
-    const urls = urlsOfItem(it);
-    if (!urls.length) continue;
-    // 用 uri(稳定标识)去重,没有 uri 就退化为首个地址的路径部分
-    const key = String(it.uri || urls[0].split('?')[0]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(urls);
-    if (out.length >= IMG_MAX) break;
-  }
-  return out;
+  const secondary = Array.isArray(post) ? post : [];
+  const order = [];
+  const byKey = new Map();
+  const add = (it) => {
+    if (!it || typeof it !== 'object') return;
+    const own = urlsOfItem(it);
+    if (!own.length) return;
+    const key = String(it.uri || own[0].split('?')[0].split('~')[0]);
+    let entry = byKey.get(key);
+    if (!entry) {
+      if (order.length >= IMG_MAX) return;
+      entry = [];
+      byKey.set(key, entry);
+      order.push(entry);
+    }
+    for (const u of own) if (!entry.includes(u)) entry.push(u);
+    entry.sort(cmpCandidate);
+  };
+  primary.forEach(add);
+  secondary.forEach(add);
+  return order;
 }
 
 /* 文件头嗅探:CDN 的 content-type 经常骗人 —— 微信公众号图片的原图接口
@@ -133,12 +140,15 @@ function safeName(s) {
   return t;
 }
 
-/* 依次尝试候选地址,返回 { ok, buf, ext } */
+/* 依次尝试候选地址,返回 { ok, buf, ext };带水印地址一律跳过,宁缺毋滥 */
 async function fetchOne(urls, opts) {
   const o = opts || {};
   const ua = o.ua || 'Mozilla/5.0';
+  const all = (urls || []).filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u));
+  const list = all.filter((u) => !isWatermarkUrl(u));
+  if (!list.length) return { ok: false, message: all.length ? '仅有带水印地址，已跳过' : '没有可用地址' };
   let lastErr = null;
-  for (const u of urls || []) {
+  for (const u of list) {
     try {
       const res = await fetch(u, {
         headers: {
@@ -161,7 +171,7 @@ async function fetchOne(urls, opts) {
       lastErr = e;
     }
   }
-  return { ok: false, message: (lastErr && lastErr.message) || '没有可用地址' };
+  return { ok: false, message: '干净原图地址均不可用（' + ((lastErr && lastErr.message) || '未知错误') + '）' };
 }
 
 /* 顺序下载到 outDir,默认命名为 01.jpg / 02.jpg...
@@ -205,4 +215,4 @@ async function downloadAll(args) {
   };
 }
 
-module.exports = { IMG_MAX, pickUrls, urlsOfItem, fromAweme, extOf, sniffExt, safeName, fetchOne, downloadAll };
+module.exports = { IMG_MAX, isWatermarkUrl, pickUrls, urlsOfItem, fromAweme, extOf, sniffExt, safeName, fetchOne, downloadAll };

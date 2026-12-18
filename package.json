@@ -1,7 +1,7 @@
 {
   "name": "liquid-drop",
   "productName": "Liquid Drop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "多平台内容下载 + B 站批量取关桌面工具(Electron)",
   "main": "main.js",
   "author": "local",
@@ -9,7 +9,8 @@
   "scripts": {
     "start": "electron .",
     "pack": "electron-builder --win --dir",
-    "dist": "electron-builder --win"
+    "dist": "electron-builder --win",
+    "release:gitee": "node scripts/release-gitee.js"
   },
   "devDependencies": {
     "electron": "^33.0.0",
@@ -28,6 +29,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "updater.js",
       "emoji-export.js",
       "douyin-images.js",
       "douyin-fetch.js",
