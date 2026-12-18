@@ -52,6 +52,7 @@ window.bili = {
   downloadTelegramMt: () => ok({ ok: false, message: '测试桩没有真实下载' }),
   queueList: () => ok(window.__queueTasks || []),
   queueAdd: (args) => ok({ ok: true, task: { id: 'q1' }, args: args }),
+  queueUpdate: (id, patch) => ok({ ok: true, task: { id: id, ...patch } }),
   queueRemove: () => ok({ ok: true }),
   queueRetry: () => ok({ ok: true }),
   queueClearDone: () => ok({ ok: true }),
@@ -70,4 +71,6 @@ window.bili = {
   updateDownload: () => ok({ ok: false, message: '测试桩没有真实更新包' }),
   updateInstall: () => ok({ ok: false, message: '测试桩没有真实安装' }),
   onUpdateProgress: noop,
+  clipboardRead: () => ok(''),
+  onClipboardText: noop,
 };

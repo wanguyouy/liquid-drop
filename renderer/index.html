@@ -89,7 +89,7 @@
         <span class="badge-soft" id="queueCount">0 个任务</span>
         <button id="queueClearBtn" class="btn ghost small" style="margin-left:auto">清除已完成</button>
       </div>
-      <div class="muted hint">链接和进度自动保存；退出应用再打开会自动续上。最多同时下 3 个。</div>
+      <div class="muted hint">Telegram 任务退出后自动续传；视频/图集保存链接，可随时点「重下」。最多同时下 3 个。</div>
       <div id="queueList" class="queue-list"></div>
     </section>
     </div><!-- /split -->
@@ -200,6 +200,14 @@
       </main>
     </div><!-- /app-body -->
   </div><!-- /app-shell -->
+
+  <div id="coverModal" class="cover-modal hidden" role="dialog" aria-modal="true" aria-label="封面预览">
+    <div class="cover-modal-box">
+      <button id="coverModalClose" class="qbtn cover-modal-close" type="button" title="关闭">✕</button>
+      <img id="coverModalImg" referrerpolicy="no-referrer" alt="封面">
+    </div>
+  </div>
+  <div id="toast" class="toast hidden" role="status"></div>
 
   <script src="common.js"></script>
   <script src="app.js"></script>

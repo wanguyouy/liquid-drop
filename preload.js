@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('bili', {
   /* 下载队列:多任务并行 + 链接与进度持久化 */
   queueList: () => ipcRenderer.invoke('queue:list'),
   queueAdd: (args) => ipcRenderer.invoke('queue:add', args),
+  queueUpdate: (id, patch) => ipcRenderer.invoke('queue:update', id, patch),
   queueRemove: (id) => ipcRenderer.invoke('queue:remove', id),
   queueRetry: (id) => ipcRenderer.invoke('queue:retry', id),
   queueClearDone: () => ipcRenderer.invoke('queue:clear-done'),
@@ -99,4 +100,7 @@ contextBridge.exposeInMainWorld('bili', {
   updateDownload: (version) => ipcRenderer.invoke('update:download', version),
   updateInstall: () => ipcRenderer.invoke('update:install'),
   onUpdateProgress: (cb) => ipcRenderer.on('update:progress', (_e, p) => cb(p)),
+  /* 剪贴板链接识别 */
+  clipboardRead: () => ipcRenderer.invoke('clipboard:current'),
+  onClipboardText: (cb) => ipcRenderer.on('clipboard:text', (_e, text) => cb(text)),
 });

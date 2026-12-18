@@ -1,5 +1,6 @@
 /* 主界面:视频下载(B 站 / 抖音 / 支付宝 / Telegram / 公众号 自动识别) */
 let dlRunning = false;
+let parsing = false;
 let dlPlatform = null; // 'bilibili' | 'douyin' | 'alipay' | 'telegram' | 'wechat'
 let biliVideo = null;
 let biliPlay = null;
@@ -8,6 +9,43 @@ let apVideo = null;
 let tgVideo = null;
 let wxArticle = null;
 let tgLastMt = null; // 最近一次 MTProto 下载参数,失败后「重试」直接复用,不用重新选文件
+let parsedLink = ''; // 本次解析对应的原始链接，写入队列记录用于重下
+let manualTaskId = '';
+let manualTaskKind = '';
+
+function pickFirstUrl(value) {
+  if (Array.isArray(value)) {
+    for (const v of value) {
+      const u = pickFirstUrl(v);
+      if (u) return u;
+    }
+    return '';
+  }
+  const s = String(value || '');
+  return /^https?:\/\//i.test(s) ? s.replace(/^http:\/\//i, 'https://') : '';
+}
+
+function wechatCoverOf(r) {
+  const modes = (r && r.modes) || [];
+  for (const m of modes) {
+    const imgs = (m && m.images) || [];
+    const pick = imgs.find((it) => it && it.label === '封面') || imgs[0];
+    const u = pickFirstUrl([pick && pick.thumb, pick && pick.url, pick && pick.fallback]);
+    if (u) return u;
+  }
+  return '';
+}
+
+function telegramCoverOf(r) {
+  if (!r) return '';
+  const direct = pickFirstUrl([r.cover]);
+  if (direct) return direct;
+  if (r.kind === 'photo') {
+    const first = (r.images || [])[0] || {};
+    return pickFirstUrl(first.urls || []);
+  }
+  return '';
+}
 
 function detectPlatform(text) {
   const t = String(text || '');
@@ -66,8 +104,9 @@ function setAccount(info) {
 
 /* ---------- 解析 ---------- */
 async function parseShare() {
-  if (dlRunning) return;
+  if (dlRunning || parsing) return;
   let text = $('shareInput').value;
+  parsedLink = '';
   if (!text.trim()) { dlStatus('请先粘贴分享链接'); return; }
   let p = detectPlatform(text);
   $('videoPanel').classList.add('hidden');
@@ -79,6 +118,7 @@ async function parseShare() {
   const retryBtn = $('retryBtn');
   if (retryBtn) retryBtn.classList.add('hidden');
   $('downloadBtn').disabled = true;
+  parsing = true;
   try {
     if (!p) {
       /* 域名看不出来(ur.lepudding.com 这类第三方短链):
@@ -91,6 +131,7 @@ async function parseShare() {
       if (p === 'telegram' && s.text) text = s.text;
       updatePlatformBadgeFor(p);
     }
+    parsedLink = text;
     dlPlatform = p;
     if (p === 'bilibili') await parseBili(text);
     else if (p === 'alipay') await parseAlipay(text);
@@ -99,6 +140,8 @@ async function parseShare() {
     else await parseDouyin(text);
   } catch (e) {
     dlStatus('出错:' + ((e && e.message) || e));
+  } finally {
+    parsing = false;
   }
 }
 
@@ -180,14 +223,15 @@ async function parseDouyin(text) {
   if (!cap || !cap.ok) { dlStatus('获取内容失败:' + ((cap && cap.message) || '超时')); return; }
   $('videoPanel').classList.remove('hidden');
   $('biliOptions').classList.add('hidden');
+  const cover = pickFirstUrl(cap.cover) || (cap.kind === 'images' ? pickFirstUrl(cap.images) : '');
   if (cap.kind === 'images') {
-    dyVideo = { kind: 'images', images: cap.images, title: cap.title };
+    dyVideo = { kind: 'images', images: cap.images, title: cap.title, cover: cover };
     $('vTitle').textContent = cap.title;
     $('vMeta').textContent = '抖音图集 · ' + cap.images.length + ' 张';
     renderImgStrip(cap.images);
     $('downloadBtn').textContent = '选择文件夹并保存图集';
   } else {
-    dyVideo = { kind: 'video', videoUrls: cap.videoUrls, audioUrls: cap.audioUrls, title: cap.title };
+    dyVideo = { kind: 'video', videoUrls: cap.videoUrls, audioUrls: cap.audioUrls, title: cap.title, cover: cover };
     $('vTitle').textContent = cap.title;
     $('vMeta').textContent = '抖音 · ID ' + rr.id;
     renderImgStrip([]);
@@ -203,7 +247,7 @@ async function parseAlipay(text) {
   const r = await window.bili.fetchAlipay(text);
   if (!r || !r.ok) { dlStatus('解析失败:' + ((r && r.message) || '无响应')); return; }
   const qs = r.qualities || [];
-  apVideo = { title: r.title, qualities: qs, videoUrls: r.videoUrls || [] };
+  apVideo = { title: r.title, qualities: qs, videoUrls: r.videoUrls || [], cover: r.cover || '' };
 
   $('videoPanel').classList.remove('hidden');
   $('vTitle').textContent = r.title || '支付宝视频';
@@ -236,7 +280,7 @@ async function parseWechat(text) {
   dlStatus('解析中…');
   const r = await window.bili.fetchWechatArticle(text);
   if (!r || !r.ok) { dlStatus('解析失败:' + ((r && r.message) || '无响应')); return; }
-  wxArticle = r;
+  wxArticle = Object.assign({}, r, { cover: r.cover || wechatCoverOf(r) });
   const modes = r.modes || [];
   const first = modes[0] || { images: [] };
   $('videoPanel').classList.remove('hidden');
@@ -276,7 +320,7 @@ async function parseTelegram(text) {
     dlStatus('公开网页拿不到（' + ((r && r.message) || '无响应') + '），改用本机登录态走 MTProto…');
     return parseTelegramMt(text);
   }
-  tgVideo = r;
+  tgVideo = Object.assign({}, r, { cover: telegramCoverOf(r) });
   $('videoPanel').classList.remove('hidden');
   $('vTitle').textContent = r.title || 'Telegram';
   const meta = ['Telegram'];
@@ -324,6 +368,25 @@ function renderImgStrip(images) {
 }
 
 /* ---------- 下载 ---------- */
+function parsedCover() {
+  if (dlPlatform === 'bilibili' && biliVideo) return pickFirstUrl(biliVideo.cover);
+  if (dlPlatform === 'alipay' && apVideo) return pickFirstUrl(apVideo.cover);
+  if (dlPlatform === 'telegram' && tgVideo) return pickFirstUrl(tgVideo.cover);
+  if (dlPlatform === 'wechat' && wxArticle) return pickFirstUrl(wxArticle.cover);
+  if (dlPlatform === 'douyin' && dyVideo) return pickFirstUrl(dyVideo.cover);
+  return '';
+}
+
+function taskLinkOf() {
+  const input = $('shareInput');
+  return parsedLink || String((input && input.value) || '').trim();
+}
+
+function finishedTaskBytes(taskId) {
+  const t = queueTasks.find((x) => x.id === taskId);
+  return (t && (t.total || t.received)) || 0;
+}
+
 async function startDownload() {
   if (dlRunning) return;
   if (dlPlatform === 'bilibili') return startBiliDownload();
@@ -353,14 +416,26 @@ async function startAlipayDownload() {
   $('parseBtn').disabled = true;
   setDlBar(0);
   dlStatus('下载中…(' + (pick ? pick.label : '默认清晰度') + ')');
+  manualTaskId = await addManualTask({
+    platform: 'alipay', kind: 'video', link: taskLinkOf(), dest: savePath,
+    title: v.title, cover: parsedCover(), total: Number(pick && pick.size) || 0,
+  });
+  manualTaskKind = 'video';
   try {
     const r = await window.bili.downloadAlipay({ videoUrls: urls, dest: savePath, title: v.title });
     if (!r.ok) throw new Error(r.message);
     setDlBar(100);
     dlStatus('✅ 已保存:' + (r.dest || savePath));
+    if (manualTaskId) {
+      const done = finishedTaskBytes(manualTaskId) || Number(pick && pick.size) || 0;
+      await updateManualTask(manualTaskId, { status: 'done', dest: r.dest || savePath, received: done, total: done });
+    }
   } catch (e) {
-    dlStatus('❌ 下载失败:' + ((e && e.message) || e));
+    const msg = (e && e.message) || String(e);
+    dlStatus('❌ 下载失败:' + msg);
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'error', error: msg });
   } finally {
+    manualTaskId = ''; manualTaskKind = '';
     dlRunning = false;
     $('downloadBtn').disabled = false;
     $('parseBtn').disabled = false;
@@ -385,6 +460,11 @@ async function startWechatDownload() {
   $('parseBtn').disabled = true;
   setDlBar(0);
   dlStatus('下载图集…(' + (mode.label || '图片') + ')');
+  manualTaskId = await addManualTask({
+    platform: 'wechat', kind: 'gallery', link: taskLinkOf(), dest: dir,
+    title: v.title, cover: parsedCover(),
+  });
+  manualTaskKind = 'gallery';
   try {
     const images = imgs.map((it) => [it.url].concat(it.fallback ? [it.fallback] : []));
     const names = imgs.map((it) => (it.label === '封面' ? '封面' : ''));
@@ -392,9 +472,13 @@ async function startWechatDownload() {
     if (!r.ok) throw new Error(r.message || '下载失败');
     setDlBar(100);
     dlStatus('✅ 已保存 ' + r.saved + ' 张到:' + r.dir + (r.failed ? '（' + r.failed + ' 张失败）' : ''));
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'done', dest: r.dir || dir });
   } catch (e) {
-    dlStatus('❌ 下载失败:' + ((e && e.message) || e));
+    const msg = (e && e.message) || String(e);
+    dlStatus('❌ 下载失败:' + msg);
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'error', error: msg });
   } finally {
+    manualTaskId = ''; manualTaskKind = '';
     dlRunning = false;
     $('downloadBtn').disabled = false;
     $('parseBtn').disabled = false;
@@ -417,10 +501,11 @@ async function parseTelegramMt(text) {
       return { ok: false };
     }
     const label = (r.channel && r.channel.title) || (r.channel && r.channel.username) || 'Telegram';
-    tgVideo = { mt: true, link: text, title: label, items: items };
+    const first = items[0];
+    const mtCover = pickFirstUrl([first && first.cover, first && first.thumb, first && first.thumbnail]);
+    tgVideo = { mt: true, link: text, title: label, items: items, cover: mtCover };
     $('videoPanel').classList.remove('hidden');
     $('vTitle').textContent = items.length > 1 ? label + '（' + items.length + ' 个媒体）' : label;
-    const first = items[0];
     const meta = ['Telegram · MTProto'];
     if (first.kind === 'document' && first.isVideo) meta.push('视频');
     else if (first.kind === 'photo') meta.push('图片');
@@ -471,14 +556,26 @@ async function startTelegramDownload() {
   $('parseBtn').disabled = true;
   setDlBar(0);
   dlStatus('下载中…(走代理,可能需要一会儿)');
+  manualTaskId = await addManualTask({
+    platform: 'telegram', kind: 'video', link: taskLinkOf(), dest: savePath,
+    title: v.title, cover: parsedCover(), total: Number(pick && pick.size) || 0,
+  });
+  manualTaskKind = 'video';
   try {
     const r = await window.bili.downloadTelegram({ videoUrls: urls, dest: savePath, title: v.title });
     if (!r.ok) throw new Error(r.message);
     setDlBar(100);
     dlStatus('✅ 已保存:' + (r.dest || savePath));
+    if (manualTaskId) {
+      const done = finishedTaskBytes(manualTaskId) || Number(r.bytes) || Number(pick && pick.size) || 0;
+      await updateManualTask(manualTaskId, { status: 'done', dest: r.dest || savePath, received: done, total: done });
+    }
   } catch (e) {
-    dlStatus('❌ 下载失败:' + ((e && e.message) || e));
+    const msg = (e && e.message) || String(e);
+    dlStatus('❌ 下载失败:' + msg);
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'error', error: msg });
   } finally {
+    manualTaskId = ''; manualTaskKind = '';
     dlRunning = false;
     $('downloadBtn').disabled = false;
     $('parseBtn').disabled = false;
@@ -537,6 +634,9 @@ async function startTelegramMtDownload() {
       dest: dests[k],
       title: label,
       total: Number(p.it.size) || 0,
+      platform: 'telegram',
+      kind: 'media',
+      cover: pickFirstUrl(v.cover || ''),
     });
     if (!r || !r.ok) { lastErr = (r && r.message) || '无响应'; continue; }
     if (r.duplicate) dup += 1; else added += 1;
@@ -550,6 +650,8 @@ async function startTelegramMtDownload() {
 
 /* ---------- 下载队列 ---------- */
 let queueTasks = [];
+const coverToastShown = new Set();
+let toastTimer = null;
 
 function queueStatusText(s) {
   return { queued: '排队中', downloading: '下载中', done: '已完成', error: '失败' }[s] || s;
@@ -561,6 +663,76 @@ function queuePct(t) {
   return t && t.total ? Math.min(100, Math.round((t.received || 0) / t.total * 100)) : 0;
 }
 
+function showToast(msg) {
+  const el = $('toast');
+  if (!el) return;
+  el.textContent = String(msg || '');
+  el.classList.remove('hidden');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.add('hidden');
+  }, 3200);
+}
+
+function openCoverPreview(url) {
+  const u = String(url || '');
+  if (!/^https?:\/\//i.test(u)) { showToast('这条任务没有可查看的封面'); return; }
+  const modal = $('coverModal');
+  const img = $('coverModalImg');
+  if (!modal || !img) return;
+  img.src = u;
+  modal.classList.remove('hidden');
+}
+
+function closeCoverPreview() {
+  const modal = $('coverModal');
+  if (modal) modal.classList.add('hidden');
+}
+
+async function addManualTask(info) {
+  if (!window.bili.queueAdd) return '';
+  try {
+    const r = await window.bili.queueAdd({
+      engine: 'manual',
+      platform: info.platform || '',
+      kind: info.kind || 'video',
+      link: info.link || '',
+      dest: info.dest || '',
+      title: info.title || '',
+      cover: info.cover || '',
+      total: Number(info.total) || 0,
+    });
+    if (!r || !r.ok || !r.task) return '';
+    await refreshQueue();
+    return r.task.id || '';
+  } catch (_) { return ''; }
+}
+
+async function updateManualTask(id, patch) {
+  if (!id || !window.bili.queueUpdate) return;
+  try {
+    await window.bili.queueUpdate(id, patch);
+    await refreshQueue();
+  } catch (_) { /* 队列记录失败不影响下载结果 */ }
+}
+
+function taskCoverHtml(t) {
+  if (t.cover) {
+    return '<button type="button" class="qcover" data-qact="cover" data-url="' + esc(t.cover) + '" title="查看封面">' +
+      '<img class="qcover-img" loading="lazy" referrerpolicy="no-referrer" src="' + esc(t.cover) + '" alt="封面"></button>';
+  }
+  return '<span class="qcover qcover-empty" aria-hidden="true">' + (t.kind === 'gallery' ? '▧' : '▶') + '</span>';
+}
+
+function redownloadTask(t) {
+  if (!t || !t.link) return;
+  if (dlRunning || parsing) { showToast('当前有下载任务，请稍后再试'); return; }
+  const input = $('shareInput');
+  if (input) input.value = t.link;
+  updatePlatformBadge();
+  parseShare();
+}
+
 function renderQueue() {
   const box = $('queueList');
   if (!box) return;
@@ -568,21 +740,41 @@ function renderQueue() {
   if (count) count.textContent = queueTasks.length + ' 个任务';
   if (!queueTasks.length) { box.innerHTML = ''; return; }
   box.innerHTML = queueTasks.map((t) => {
-    const pct = queuePct(t);
-    const size = t.total ? fmtSize(t.received) + ' / ' + fmtSize(t.total) : fmtSize(t.received);
-    const meta = t.status === 'error' && t.error
-      ? '<span class="qerr">' + esc(t.error) + '</span> · ' + esc(t.dest)
-      : esc(size) + ' · ' + esc(t.dest);
+    const isManual = t.engine === 'manual';
+    const isGallery = isManual && t.kind === 'gallery';
+    const showPct = isManual ? (!isGallery && (Number(t.total) || 0) > 0) : true;
+    const pct = showPct ? queuePct(t) : 0;
+    const showBar = isManual ? (!isGallery && (Number(t.total) || 0) > 0) : true;
+    let meta;
+    if (t.status === 'error' && t.error) {
+      meta = '<span class="qerr">' + esc(t.error) + '</span> · ' + esc(t.dest);
+    } else if (isGallery) {
+      meta = esc(t.dest);
+    } else {
+      const size = t.total ? fmtSize(t.received) + ' / ' + fmtSize(t.total) : (t.received ? fmtSize(t.received) : '');
+      meta = (size ? esc(size) + ' · ' : '') + esc(t.dest);
+    }
     const bar = t.status === 'done' ? 'bar-pink' : 'bar-blue';
+    const btns = [];
+    if (isManual) {
+      if (t.status === 'done') btns.push('<button class="qbtn" data-qact="open" title="打开文件所在文件夹">📁</button>');
+      if (t.status !== 'downloading' && t.status !== 'queued') {
+        btns.push('<button class="qbtn" data-qact="redownload" title="重新解析链接并下载">重下</button>');
+      }
+      if (t.status !== 'downloading') btns.push('<button class="qbtn" data-qact="del" title="移除任务">✕</button>');
+    } else {
+      if (t.status === 'error') btns.push('<button class="qbtn" data-qact="retry" title="重新下载">♻️</button>');
+      if (t.status === 'done') btns.push('<button class="qbtn" data-qact="open" title="打开文件所在文件夹">📁</button>');
+      if (t.status !== 'downloading') btns.push('<button class="qbtn" data-qact="del" title="移除任务">✕</button>');
+    }
     return '<div class="qitem" data-qid="' + esc(t.id) + '">' +
       '<div class="qrow">' +
+        taskCoverHtml(t) +
         '<span class="qtitle" title="' + esc(t.link) + '">' + esc(t.title || t.link) + '</span>' +
-        '<span class="qstatus ' + queueStatusClass(t.status) + '">' + queueStatusText(t.status) + ' ' + pct + '%</span>' +
-        (t.status === 'error' ? '<button class="qbtn" data-qact="retry" title="重新下载">♻️</button>' : '') +
-        (t.status === 'done' ? '<button class="qbtn" data-qact="open" title="打开文件所在文件夹">📁</button>' : '') +
-        (t.status === 'downloading' ? '' : '<button class="qbtn" data-qact="del" title="移除任务">✕</button>') +
+        '<span class="qstatus ' + queueStatusClass(t.status) + '">' + queueStatusText(t.status) + (showPct ? ' ' + pct + '%' : '') + '</span>' +
+        btns.join('') +
       '</div>' +
-      '<div class="progress slim"><div class="bar ' + bar + '" style="width:' + pct + '%"></div></div>' +
+      (showBar ? '<div class="progress slim"><div class="bar ' + bar + '" style="width:' + pct + '%"></div></div>' : '') +
       '<div class="qmeta">' + meta + '</div>' +
     '</div>';
   }).join('');
@@ -605,10 +797,13 @@ async function refreshQueue() {
   } catch (_) { /* 队列不可用时不影响主界面 */ }
 }
 
-async function queueAction(id, act) {
+async function queueAction(id, act, url) {
+  const t = queueTasks.find((x) => x.id === id) || {};
   if (act === 'retry') await window.bili.queueRetry(id);
   else if (act === 'del') await window.bili.queueRemove(id);
-  else if (act === 'open') await window.bili.queueOpen((queueTasks.find((x) => x.id === id) || {}).dest);
+  else if (act === 'open') await window.bili.queueOpen(t.dest);
+  else if (act === 'cover') { openCoverPreview(url || t.cover); return; }
+  else if (act === 'redownload') { redownloadTask(t); return; }
   await refreshQueue();
 }
 
@@ -670,13 +865,25 @@ async function startTgPhotoSave() {
   $('downloadBtn').disabled = true;
   $('parseBtn').disabled = true;
   dlStatus('保存图片中…');
+  manualTaskId = await addManualTask({
+    platform: 'telegram', kind: 'photo', link: taskLinkOf(), dest: savePath,
+    title: v.title, cover: parsedCover(),
+  });
+  manualTaskKind = 'video';
   try {
     const r = await window.bili.saveTelegramPhoto({ url: url, dest: savePath, title: v.title });
     if (!r.ok) throw new Error(r.message);
     dlStatus('✅ 已保存:' + (r.dest || savePath));
+    if (manualTaskId) {
+      const done = Number(r.bytes) || 0;
+      await updateManualTask(manualTaskId, { status: 'done', dest: r.dest || savePath, received: done, total: done });
+    }
   } catch (e) {
-    dlStatus('❌ 保存失败:' + ((e && e.message) || e));
+    const msg = (e && e.message) || String(e);
+    dlStatus('❌ 保存失败:' + msg);
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'error', error: msg });
   } finally {
+    manualTaskId = ''; manualTaskKind = '';
     dlRunning = false;
     $('downloadBtn').disabled = false;
     $('parseBtn').disabled = false;
@@ -703,6 +910,13 @@ async function startBiliDownload() {  const vids = biliPlay.videos;
   $('parseBtn').disabled = true;
   setDlBar(0);
   dlStatus('下载视频流…');
+  let taskTitle = biliVideo.title;
+  if (biliVideo.pages.length > 1 && part) taskTitle += ' P' + part.page;
+  manualTaskId = await addManualTask({
+    platform: 'bilibili', kind: 'video', link: taskLinkOf(), dest: savePath,
+    title: taskTitle, cover: parsedCover(),
+  });
+  manualTaskKind = 'video';
   try {
     const r = await window.bili.downloadStreams({ key: 'cur', videoUrls: v.urls, audioUrls: best.urls, videoTmp, audioTmp });
     if (!r.ok) throw new Error(r.message);
@@ -711,9 +925,16 @@ async function startBiliDownload() {  const vids = biliPlay.videos;
     const m = await window.bili.mux({ videoTmp, audioTmp, outPath: savePath });
     if (!m.ok) throw new Error(m.message);
     dlStatus('✅ 已保存:' + savePath);
+    if (manualTaskId) {
+      const done = finishedTaskBytes(manualTaskId);
+      await updateManualTask(manualTaskId, { status: 'done', dest: savePath, received: done, total: done });
+    }
   } catch (e) {
-    dlStatus('❌ 下载失败:' + ((e && e.message) || e));
+    const msg = (e && e.message) || String(e);
+    dlStatus('❌ 下载失败:' + msg);
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'error', error: msg });
   } finally {
+    manualTaskId = ''; manualTaskKind = '';
     await window.bili.cleanup([videoTmp, audioTmp]);
     dlRunning = false;
     $('downloadBtn').disabled = false;
@@ -731,14 +952,26 @@ async function startDouyinDownload() {
   $('parseBtn').disabled = true;
   setDlBar(0);
   dlStatus('下载中…');
+  manualTaskId = await addManualTask({
+    platform: 'douyin', kind: 'video', link: taskLinkOf(), dest: savePath,
+    title: v.title, cover: parsedCover(),
+  });
+  manualTaskKind = 'video';
   try {
     const r = await window.bili.downloadDyVideo({ key: 'dyv', videoUrls: v.videoUrls, audioUrls: v.audioUrls, dest: savePath, title: v.title });
     if (!r.ok) throw new Error(r.message);
     setDlBar(100);
     dlStatus('✅ 已保存:' + (r.dest || savePath));
+    if (manualTaskId) {
+      const done = finishedTaskBytes(manualTaskId);
+      await updateManualTask(manualTaskId, { status: 'done', dest: r.dest || savePath, received: done, total: done });
+    }
   } catch (e) {
-    dlStatus('❌ 下载失败:' + ((e && e.message) || e));
+    const msg = (e && e.message) || String(e);
+    dlStatus('❌ 下载失败:' + msg);
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'error', error: msg });
   } finally {
+    manualTaskId = ''; manualTaskKind = '';
     dlRunning = false;
     $('downloadBtn').disabled = false;
     $('parseBtn').disabled = false;
@@ -756,14 +989,23 @@ async function startDyImageDownload() {
   $('parseBtn').disabled = true;
   setDlBar(0);
   dlStatus('下载图集…');
+  manualTaskId = await addManualTask({
+    platform: 'douyin', kind: 'gallery', link: taskLinkOf(), dest: dir,
+    title: v.title, cover: parsedCover(),
+  });
+  manualTaskKind = 'gallery';
   try {
     const r = await window.bili.downloadDyImages({ images: v.images, destDir: dir, title: v.title });
     if (!r.ok) throw new Error(r.message || '下载失败');
     setDlBar(100);
     dlStatus('✅ 已保存 ' + r.saved + ' 张到:' + r.dir + (r.failed ? '（' + r.failed + ' 张失败）' : ''));
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'done', dest: r.dir || dir });
   } catch (e) {
-    dlStatus('❌ 下载失败:' + ((e && e.message) || e));
+    const msg = (e && e.message) || String(e);
+    dlStatus('❌ 下载失败:' + msg);
+    if (manualTaskId) await updateManualTask(manualTaskId, { status: 'error', error: msg });
   } finally {
+    manualTaskId = ''; manualTaskKind = '';
     dlRunning = false;
     $('downloadBtn').disabled = false;
     $('parseBtn').disabled = false;
@@ -863,6 +1105,31 @@ async function installUpdate() {
   }
 }
 
+/* ---------- 剪贴板链接识别 ---------- */
+let clipboardSeen = '';
+let lastAutoFilled = null;
+
+function applyClipboardText(raw, initial) {
+  const text = String(raw || '').trim();
+  if (text === clipboardSeen) return;
+  clipboardSeen = text;
+  if (!text || !detectPlatform(text)) return;
+  const input = $('shareInput');
+  if (!input) return;
+  const current = String(input.value || '').trim();
+  const editing = typeof document !== 'undefined' && document.activeElement === input &&
+    (!document.hasFocus || document.hasFocus());
+  const userContent = !!current && current !== lastAutoFilled;
+  if (initial) {
+    if (current || dlRunning || parsing) return;
+  } else if (dlRunning || parsing || editing || userContent) {
+    return;
+  }
+  input.value = text;
+  lastAutoFilled = text;
+  updatePlatformBadge();
+}
+
 /* ---------- 绑定 ---------- */
 const updateCheckBtn = $('checkUpdateBtn');
 if (updateCheckBtn) updateCheckBtn.addEventListener('click', () => checkUpdate(true));
@@ -873,6 +1140,10 @@ if (window.bili.onUpdateProgress) window.bili.onUpdateProgress((p) => {
   const label = p.total ? p.percent + '%' : fmtSize(p.received || 0);
   setUpdateStatus('正在下载 v' + updateInfo.latestVersion + '… ' + label, 'new');
 });
+if (window.bili.onClipboardText) window.bili.onClipboardText((text) => applyClipboardText(text, false));
+if (window.bili.clipboardRead) {
+  window.bili.clipboardRead().then((text) => applyClipboardText(text, true)).catch(() => {});
+}
 $('openUnfollowBtn').addEventListener('click', () => window.bili.openUnfollow());
 $('loginChipBtn').addEventListener('click', () => window.bili.startLogin());
 $('shareInput').addEventListener('input', updatePlatformBadge);
@@ -883,12 +1154,32 @@ $('retryBtn').addEventListener('click', () => {
   if (tgLastMt && !dlRunning) runTelegramMtDownload(tgLastMt);
 });
 /* 队列区:事件委托，行是动态生成的 */
+const coverModal = $('coverModal');
+if (coverModal) coverModal.addEventListener('click', (e) => { if (e.target === coverModal) closeCoverPreview(); });
+const coverModalClose = $('coverModalClose');
+if (coverModalClose) coverModalClose.addEventListener('click', closeCoverPreview);
+const coverModalImg = $('coverModalImg');
+if (coverModalImg) coverModalImg.addEventListener('error', () => {
+  if (!coverModalImg.src) return;
+  closeCoverPreview();
+  showToast('封面加载失败，链接可能已过期');
+});
+/* 远程封面地址可能过期，加载失败只冒一个气泡，不打断列表 */
+document.addEventListener('error', (e) => {
+  const el = e && e.target;
+  if (!el || el.tagName !== 'IMG' || !el.classList || !el.classList.contains('qcover-img')) return;
+  const src = el.getAttribute ? el.getAttribute('src') : (el.src || '');
+  if (src && coverToastShown.has(src)) return;
+  if (src) coverToastShown.add(src);
+  el.classList.add('qcover-failed');
+  showToast('封面加载失败，链接可能已过期');
+}, true);
 const qlist = $('queueList');
 if (qlist) qlist.addEventListener('click', (e) => {
   const btn = e.target && e.target.closest ? e.target.closest('[data-qact]') : null;
   if (!btn) return;
   const item = btn.closest('[data-qid]');
-  if (item) queueAction(item.dataset.qid, btn.dataset.qact);
+  if (item) queueAction(item.dataset.qid, btn.dataset.qact, btn.dataset.url || '');
 });
 const qclear = $('queueClearBtn');
 if (qclear) qclear.addEventListener('click', async () => {
@@ -902,6 +1193,9 @@ if (window.bili.onQueueUpdate) window.bili.onQueueUpdate((p) => {
 window.bili.onDlProgress(({ key, taskId, received, total }) => {
   /* 队列进度带身份证，只更新对应任务行，不碰上面的单任务进度条 */
   if (key === 'queue' && taskId) { updateQueueProgress({ taskId, received, total }); return; }
+  if (manualTaskId && manualTaskKind === 'video') {
+    updateQueueProgress({ taskId: manualTaskId, received, total });
+  }
   const pct = total ? Math.min(100, Math.round((received / total) * 100)) : 0;
   if (['cur:v', 'cur:a', 'dyv', 'dya', 'dyimg', 'wxv', 'apv', 'tgv', 'wximg'].includes(key)) setDlBar(pct);
 });

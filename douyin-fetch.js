@@ -170,6 +170,33 @@ function audioUrlsOf(aweme) {
 
 /* ---------- 4. 解析 + 抓取 ---------- */
 
+function urlOf(x) {
+  if (!x) return '';
+  if (typeof x === 'string') return /^https?:\/\//i.test(x) ? x : '';
+  const list = x.url_list || x.urlList || [];
+  if (Array.isArray(list)) {
+    for (const u of list) {
+      if (/^https?:\/\//i.test(String(u || ''))) return String(u);
+    }
+  }
+  return '';
+}
+
+function coverOf(aweme) {
+  const v = (aweme && aweme.video) || {};
+  for (const c of [v.origin_cover, v.cover, v.dynamic_cover, aweme && aweme.origin_cover, aweme && aweme.cover]) {
+    const u = urlOf(c);
+    if (u) return u;
+  }
+  const imgs = images.fromAweme(aweme || {});
+  for (const group of imgs) {
+    for (const u of group || []) {
+      if (/^https:\/\//i.test(String(u || ''))) return String(u);
+    }
+  }
+  return '';
+}
+
 function sortByScore(list) {
   const score = (a) => {
     const imgs = images.fromAweme(a).length;
@@ -219,6 +246,7 @@ function parseShareHtml(html, wantId, wantKind) {
     images: kind === 'images' ? imgs : [],
     videoUrls: useVids,
     audioUrls: useAuds,
+    cover: coverOf(hit),
   }, info);
 }
 
@@ -265,6 +293,7 @@ module.exports = {
   findAwemeById,
   videoUrlsOf,
   audioUrlsOf,
+  coverOf,
   parseShareHtml,
   fetchShare,
 };

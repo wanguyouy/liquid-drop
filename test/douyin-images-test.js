@@ -3,6 +3,7 @@ const http = require('http');
 const path = require('path');
 const R = path.join(__dirname, '..');
 const img = require(path.join(R, 'douyin-images'));
+const dyFetch = require(path.join(R, 'douyin-fetch'));
 
 let pass = 0, fail = 0;
 function check(name, cond, detail) {
@@ -43,6 +44,9 @@ check('image_post_info 独有图片也保留', img.fromAweme({
   images: [{ uri: 'U1', url_list: [cleanJpg] }],
   image_post_info: { images: [{ uri: 'U2', url_list: [cleanWebp] }] },
 }).length === 2);
+check('视频封面取 origin_cover',
+  dyFetch.coverOf({ video: { origin_cover: { url_list: ['https://p3.douyinpic.com/cover.jpg'] } } }) === 'https://p3.douyinpic.com/cover.jpg');
+check('图集封面回退到首张干净图', dyFetch.coverOf({ images: [realItem] }) === cleanJpg);
 
 (async () => {
   const hits = [];

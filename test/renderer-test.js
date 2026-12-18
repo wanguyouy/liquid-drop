@@ -383,10 +383,72 @@ function makeBili(log) {
     emojiStatus: () => ok({ tool: { found: true, version: 'x' } }),
     emojiAccounts: () => ok({ ok: true, accounts: [] }),
     pickSave: () => ok(log.pickSavePath || ''),
+    resolveVideo: (text) => {
+      log.lastBiliResolve = text;
+      return ok({
+        ok: true, bvid: 'BV1xx411c7mD', aid: 1, title: 'B站测试视频', owner: 'UP主', duration: 125,
+        cover: 'https://i0.hdslb.com/test-cover.jpg',
+        pages: [{ cid: 11, page: 1, part: '正片', duration: 125 }],
+      });
+    },
+    getPlayurl: () => ok({
+      ok: true,
+      videos: [{ id: 80, name: '1080P', codecs: 'avc1', sizeMB: 12, urls: ['https://v.test/v.mp4'] }],
+      audios: [{ id: 30280, bandwidth: 1, urls: ['https://a.test/a.m4s'] }],
+    }),
+    downloadStreams: (args) => { log.biliStreams = (log.biliStreams || []).concat([args]); return ok({ ok: true }); },
+    mux: (args) => { log.biliMux = (log.biliMux || []).concat([args]); return ok({ ok: true }); },
+    cleanup: () => ok({ ok: true }),
+    resolveDyVideo: (text) => {
+      log.lastDyResolve = text;
+      return ok({ ok: true, id: '1234567890123456789', kind: 'note' });
+    },
+    fetchDyVideo: () => ok({
+      ok: true, kind: 'images', title: '抖音图集测试',
+      images: [['https://p3.douyinpic.com/1.jpg'], ['https://p3.douyinpic.com/2.jpg']],
+      cover: 'https://p3.douyinpic.com/1.jpg',
+    }),
+    downloadDyImages: (args) => {
+      log.lastDyImages = args;
+      return ok({ ok: true, dir: 'D:\\图集\\抖音图集测试', saved: args.images.length, failed: 0 });
+    },
     queueList: () => ok(log.queueTasks || []),
     queueAdd: (args) => {
       log.queueAdds = (log.queueAdds || []).concat([args]);
-      return ok({ ok: true, task: { id: 'qnew' } });
+      const manual = args && args.engine === 'manual';
+      const task = {
+        id: manual ? ('qm' + ((log.manualSeq = (log.manualSeq || 0) + 1))) : 'qnew',
+        engine: manual ? 'manual' : 'telegramMt',
+        platform: (args && args.platform) || '',
+        kind: (args && args.kind) || '',
+        link: (args && args.link) || '',
+        dest: (args && args.dest) || '',
+        title: (args && args.title) || '',
+        cover: (args && args.cover) || '',
+        itemIndex: (args && args.itemIndex) || 0,
+        status: manual ? 'downloading' : 'queued',
+        received: 0,
+        total: Number(args && args.total) || 0,
+        error: '',
+      };
+      if (manual) {
+        const tasks = log.queueTasks || [];
+        const old = tasks.find((t) => t.engine === 'manual' && t.link === task.link &&
+          t.dest === task.dest && t.kind === task.kind && t.status !== 'downloading');
+        if (old) {
+          Object.assign(old, task, { id: old.id, status: 'downloading', received: 0, total: task.total, error: '' });
+          return ok({ ok: true, task: Object.assign({}, old), reused: true });
+        }
+        log.queueTasks = [task].concat(tasks);
+        if (log.queueUpdate) log.queueUpdate({ tasks: log.queueTasks.map((t) => Object.assign({}, t)) });
+      }
+      return ok({ ok: true, task: task });
+    },
+    queueUpdate: (id, patch) => {
+      log.queueUpdates = (log.queueUpdates || []).concat([{ id: id, patch: patch }]);
+      log.queueTasks = (log.queueTasks || []).map((t) => (t.id === id ? Object.assign({}, t, patch) : t));
+      const task = log.queueTasks.find((t) => t.id === id) || Object.assign({ id: id }, patch);
+      return ok({ ok: true, task: task });
     },
     queueRemove: (id) => { log.queueRemoved = id; return ok({ ok: true }); },
     queueRetry: (id) => { log.queueRetried = id; return ok({ ok: true }); },
@@ -411,6 +473,8 @@ function makeBili(log) {
     onEmojiLog: noop, onEmojiProgress: noop, onEmojiDone: noop,
     updateCheck: () => ok({ ok: true, updateAvailable: false, currentVersion: '1.0.1' }),
     onUpdateProgress: (cb) => { log.updateProgress = cb; },
+    clipboardRead: () => ok(log.clipboardText || ''),
+    onClipboardText: (cb) => { log.clipboardCb = cb; },
   };
 }
 
@@ -424,7 +488,10 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async function main() {
   const doc = createDocument(path.join(R, 'index.html'));
-  const log = { thumb: 0, export: 0, lastExport: null, progress: null, wxDownload: 0, lastWx: null, wxSteps: [], confirmResult: true };
+  const log = {
+    thumb: 0, export: 0, lastExport: null, progress: null, wxDownload: 0, lastWx: null, wxSteps: [], confirmResult: true,
+    clipboardText: 'https://www.bilibili.com/video/BV1xx411c7mD',
+  };
   const sandbox = {
     document: doc,
     console,
@@ -458,6 +525,11 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const st = (id) => evalIn("document.getElementById('" + id + "').textContent");
   const has = (id, cls) => evalIn("document.getElementById('" + id + "').classList.contains('" + cls + "')");
+
+  check('启动时读取剪贴板并自动填入支持链接',
+    evalIn("document.getElementById('shareInput').value") === 'https://www.bilibili.com/video/BV1xx411c7mD' &&
+    /识别到:哔哩哔哩/.test(st('platformBadge')),
+    evalIn("document.getElementById('shareInput').value") + ' / ' + st('platformBadge'));
 
   /* 1. 进界面自动探测 */
   check('自动探测 tdata 并显示', /已找到数据目录/.test(st('tglStatus')), st('tglStatus').slice(0, 70));
@@ -641,7 +713,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check('队列渲染出两条任务', /任务甲/.test(qHtml()) && /任务乙/.test(qHtml()), qHtml().slice(0, 120));
   check('失败任务露出重试按钮',
     /♻️/.test(qHtml()) &&
-    evalIn("(function(){var q=document.getElementById('queueList').children[1].children[0];return q.children[2]&&q.children[2].dataset.qact})()") === 'retry');
+    evalIn("(function(){var row=document.getElementById('queueList').children[1].children[0];for(var i=0;i<row.children.length;i++){if(row.children[i].dataset&&row.children[i].dataset.qact==='retry')return row.children[i].dataset.qact;}return '';})()") === 'retry');
   check('失败原因显示在任务行', /模拟断网/.test(qHtml()));
 
   log.dlProgressCbs[0]({ key: 'queue', taskId: 'qa', received: 750, total: 1000 });
@@ -655,6 +727,92 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   evalIn("queueAction('qa','del')");
   await wait(30);
   check('删除按钮走队列移除接口', log.queueRemoved === 'qa', String(log.queueRemoved));
+
+  /* 12c. 普通视频/图集也进队列:带链接/封面,图集不记进度,重下回填并重新解析 */
+  log.queueAdds = []; log.queueUpdates = []; log.queueTasks = []; log.manualSeq = 0;
+  const wxLink = 'https://mp.weixin.qq.com/s/OwScMoYsAra3zFF8-sqcfA';
+  evalIn("var si=document.getElementById('shareInput'); si.value='" + wxLink + "'; si.dispatchEvent({type:'input'})");
+  evalIn("document.getElementById('parseBtn').click()");
+  await wait(80);
+  evalIn("document.getElementById('downloadBtn').click()");
+  await wait(100);
+  const wxAdd = (log.queueAdds || []).find((a) => a.engine === 'manual');
+  check('公众号图集下载记为队列任务(链接/封面/目录)',
+    !!(wxAdd && wxAdd.platform === 'wechat' && wxAdd.kind === 'gallery' && wxAdd.link === wxLink &&
+      wxAdd.dest === 'D:\\图集' && wxAdd.title === '初秋偶尔拍一下三次元题材' &&
+      /^https:\/\/mmbiz\.qpic\.cn\/cover/.test(wxAdd.cover || '')),
+    JSON.stringify(wxAdd));
+  check('图集完成后任务收尾为 done 并更新目录',
+    !!(log.queueUpdates || []).some((u) => u.patch && u.patch.status === 'done' && u.patch.dest === 'D:\\图集\\初秋偶尔拍一下三次元题材'),
+    JSON.stringify(log.queueUpdates));
+  const coverRowInfo = evalIn("(function(){var row=document.getElementById('queueList').children[0].children[0];var c=row.children[0];var acts=[];for(var i=0;i<row.children.length;i++){if(row.children[i].dataset&&row.children[i].dataset.qact)acts.push(row.children[i].dataset.qact);}return c.dataset.qact+'|'+c.dataset.url+'|'+(c.children[0]&&c.children[0].className)+'|'+acts.join(',')})()");
+  check('队列行显示封面与重下按钮',
+    coverRowInfo === 'cover|https://mmbiz.qpic.cn/cover/0?wx_fmt=jpeg|qcover-img|cover,open,redownload,del',
+    coverRowInfo);
+  check('图集任务行没有百分比和进度条',
+    evalIn("document.getElementById('queueList').children[0].children.length") === 2 &&
+    !/%/.test(st('queueList')),
+    st('queueList').slice(0, 120));
+  const wxTaskId = evalIn("queueTasks.find(function(t){return t.engine==='manual'&&t.platform==='wechat'}).id");
+  evalIn("queueAction('" + wxTaskId + "','cover','https://mmbiz.qpic.cn/cover/0?wx_fmt=jpeg')");
+  await wait(20);
+  check('点封面打开大图预览',
+    !has('coverModal', 'hidden') && evalIn("document.getElementById('coverModalImg').src") === 'https://mmbiz.qpic.cn/cover/0?wx_fmt=jpeg');
+  evalIn("document.getElementById('coverModalImg').dispatchEvent({type:'error'})");
+  await wait(20);
+  check('封面加载失败关闭预览并气泡提示过期',
+    has('coverModal', 'hidden') && !has('toast', 'hidden') && /封面加载失败/.test(st('toast')),
+    st('toast'));
+  evalIn("document.getElementById('shareInput').value=''");
+  evalIn("queueAction('" + wxTaskId + "','redownload')");
+  await wait(100);
+  check('点重下回填原始链接并重新解析',
+    evalIn("document.getElementById('shareInput').value") === wxLink && st('vTitle') === '初秋偶尔拍一下三次元题材',
+    evalIn("document.getElementById('shareInput').value") + ' / ' + st('vTitle'));
+
+  /* 12d. B站视频照旧走清晰度选项,下载行带封面且视频有进度 */
+  log.queueAdds = []; log.queueUpdates = []; log.queueTasks = []; log.manualSeq = 0;
+  log.pickSavePath = 'D:\\B站\\测试视频.mp4';
+  evalIn("var si=document.getElementById('shareInput'); si.value='https://www.bilibili.com/video/BV1xx411c7mD'; si.dispatchEvent({type:'input'})");
+  evalIn("document.getElementById('parseBtn').click()");
+  await wait(100);
+  check('B站解析后保留清晰度选项', /1080P/.test(st('qualitySel')), st('qualitySel'));
+  sandbox.window.bili.downloadStreams = (args) => {
+    log.biliStreams = (log.biliStreams || []).concat([args]);
+    log.dlProgressCbs[0]({ key: 'cur:v', received: 500, total: 1000 });
+    log.biliRowAtProgress = evalIn("document.getElementById('queueList').textContent");
+    return ok({ ok: true });
+  };
+  evalIn("document.getElementById('downloadBtn').click()");
+  await wait(120);
+  const bAdd = (log.queueAdds || []).find((a) => a.engine === 'manual');
+  check('B站视频下载记为队列任务并带封面',
+    !!(bAdd && bAdd.platform === 'bilibili' && bAdd.kind === 'video' &&
+      bAdd.link === 'https://www.bilibili.com/video/BV1xx411c7mD' &&
+      bAdd.cover === 'https://i0.hdslb.com/test-cover.jpg' && bAdd.dest === 'D:\\B站\\测试视频.mp4'),
+    JSON.stringify(bAdd));
+  check('B站视频下载进度同步到队列行', /下载中 50%/.test(log.biliRowAtProgress || ''), log.biliRowAtProgress);
+  check('B站下载完成记录收尾为 done',
+    !!(log.queueUpdates || []).some((u) => u.patch && u.patch.status === 'done' && u.patch.dest === 'D:\\B站\\测试视频.mp4'),
+    JSON.stringify(log.queueUpdates));
+
+  /* 12e. 抖音图集下载记队列,封面取首图 */
+  log.queueAdds = []; log.queueUpdates = []; log.queueTasks = []; log.manualSeq = 0;
+  const dyLink = 'https://v.douyin.com/XkRPD9RYKG4/';
+  evalIn("var si=document.getElementById('shareInput'); si.value='" + dyLink + "'; si.dispatchEvent({type:'input'})");
+  evalIn("document.getElementById('parseBtn').click()");
+  await wait(100);
+  check('抖音图集解析出张数', /2 张/.test(st('vMeta')), st('vMeta'));
+  evalIn("document.getElementById('downloadBtn').click()");
+  await wait(100);
+  const dyAdd = (log.queueAdds || []).find((a) => a.engine === 'manual');
+  check('抖音图集下载记为队列任务(链接/封面/目录)',
+    !!(dyAdd && dyAdd.platform === 'douyin' && dyAdd.kind === 'gallery' && dyAdd.link === dyLink &&
+      dyAdd.cover === 'https://p3.douyinpic.com/1.jpg' && dyAdd.dest === 'D:\\图集' && dyAdd.title === '抖音图集测试'),
+    JSON.stringify(dyAdd));
+  check('抖音图集完成后目录收尾为实际子目录',
+    !!(log.queueUpdates || []).some((u) => u.patch && u.patch.status === 'done' && u.patch.dest === 'D:\\图集\\抖音图集测试'),
+    JSON.stringify(log.queueUpdates));
 
   /* 13. 侧栏导航：切模块只显示对应视图，自动展开其中的折叠卡
      （假 DOM 不支持属性选择器，用 .cls 遍历代替） */
@@ -720,6 +878,40 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check('已是最新版本时隐藏安装按钮并提示',
     has('installUpdateBtn', 'hidden') && /已是最新版本 v1\.0\.2/.test(st('updateStatus')),
     st('updateStatus'));
+
+  /* 17. 剪贴板识别:只填支持的链接,不覆盖用户输入/聚焦内容/下载中内容 */
+  const sendClip = (t) => log.clipboardCb(t);
+  evalIn("var s=document.getElementById('shareInput'); s.value=''; s.dispatchEvent({type:'input'});");
+  sendClip('今天天气不错，没有链接');
+  check('剪贴板里不支持的文本不填入', evalIn("document.getElementById('shareInput').value") === '', evalIn("document.getElementById('shareInput').value"));
+  const clipShare = '复制打开抖音，看看【测试】 https://v.douyin.com/abc123/ 其他文字';
+  sendClip(clipShare);
+  check('剪贴板里的支持链接自动填入并更新平台徽章',
+    evalIn("document.getElementById('shareInput').value") === clipShare && /识别到:抖音/.test(st('platformBadge')),
+    evalIn("document.getElementById('shareInput').value"));
+
+  evalIn("var s=document.getElementById('shareInput'); s.value='https://mp.weixin.qq.com/s/OwScMoYsAra3zFF8-sqcfA'; s.dispatchEvent({type:'input'});");
+  sendClip('https://www.bilibili.com/video/BV1yy411c7mE');
+  check('用户自己改过输入框后不被剪贴板覆盖',
+    evalIn("document.getElementById('shareInput').value") === 'https://mp.weixin.qq.com/s/OwScMoYsAra3zFF8-sqcfA',
+    evalIn("document.getElementById('shareInput').value"));
+
+  evalIn("var s=document.getElementById('shareInput'); s.value=''; s.dispatchEvent({type:'input'}); document.activeElement=s;");
+  sendClip('https://www.bilibili.com/video/BV1zz411c7mF');
+  check('输入框聚焦时不覆盖', evalIn("document.getElementById('shareInput').value") === '', evalIn("document.getElementById('shareInput').value"));
+  evalIn("document.activeElement=null");
+  sendClip('https://www.bilibili.com/video/BV1aa411c7mG');
+  check('取消聚焦后新剪贴板链接可正常填入',
+    evalIn("document.getElementById('shareInput').value") === 'https://www.bilibili.com/video/BV1aa411c7mG' && /识别到:哔哩哔哩/.test(st('platformBadge')),
+    evalIn("document.getElementById('shareInput').value"));
+
+  evalIn("var s=document.getElementById('shareInput'); s.value=''; s.dispatchEvent({type:'input'}); dlRunning=true;");
+  sendClip('https://v.douyin.com/guard123/');
+  check('下载中不覆盖输入框', evalIn("document.getElementById('shareInput').value") === '', evalIn("document.getElementById('shareInput').value"));
+  evalIn("dlRunning=false; parsing=true;");
+  sendClip('https://v.douyin.com/guard456/');
+  check('解析中不覆盖输入框', evalIn("document.getElementById('shareInput').value") === '', evalIn("document.getElementById('shareInput').value"));
+  evalIn("parsing=false");
 
   const failed = checks.filter((c) => !c.pass).length;
   const out = path.join(__dirname, 'result.json');

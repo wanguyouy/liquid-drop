@@ -6,6 +6,8 @@
  * 每次执行任务都重新 fetchPost 拿最新 media，再交给现成的自动续传
  * 下载函数；.part 文件本身就是进度存档，所以退出应用也不会丢。
  *
+ * 只执行 engine='telegramMt' 的任务；engine='manual' 是图集/视频的下载记录，
+ * 由渲染层原有下载流程更新状态，退出后不自动续传，点重下才重新开始。
  * 任务状态:queued(排队) → downloading → done / error
  * 进度不走账本文件(太频繁)，而是用 dl:progress 带 taskId 广播；
  * 账本只在状态变化与每 2 秒节流时落盘。
@@ -18,6 +20,10 @@ const crypto = require('crypto');
 
 function newId() {
   return 'dl_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex');
+}
+
+function engineOf(t) {
+  return t && t.engine === 'manual' ? 'manual' : 'telegramMt';
 }
 
 class DownloadQueue {
@@ -48,9 +54,18 @@ class DownloadQueue {
         this.log('[队列] 账本损坏，已忽略:' + ((e && e.message) || e));
       }
     }
-    /* 上次是下载中被关掉的：进程没了，任务不可能还在跑，全部回队列自动续 */
+    /* 上次是下载中被关掉的：进程没了，任务不可能还在跑，全部回队列自动续；
+       普通视频/图集记录不自动重跑，标成可重下的失败状态 */
     let restored = 0;
     for (const t of this.tasks) {
+      t.engine = engineOf(t);
+      if (t.engine === 'manual') {
+        if (t.status === 'downloading' || t.status === 'queued') {
+          t.status = 'error';
+          t.error = '上次下载被中断，可重新下载';
+        }
+        continue;
+      }
       if (t.status === 'downloading' || t.status === 'queued') {
         t.status = 'queued';
         t.error = '';
@@ -96,9 +111,13 @@ class DownloadQueue {
   public(t) {
     return {
       id: t.id,
+      engine: engineOf(t),
+      platform: t.platform || '',
+      kind: t.kind || '',
       link: t.link,
       dest: t.dest,
       title: t.title,
+      cover: t.cover || '',
       itemIndex: t.itemIndex || 0,
       status: t.status,
       received: t.received || 0,
@@ -116,21 +135,69 @@ class DownloadQueue {
   /* ---------- 任务操作 ---------- */
   async add(input) {
     const a = input || {};
+    const engine = a.engine === 'manual' ? 'manual' : 'telegramMt';
     const link = String(a.link || '').trim();
     const dest = String(a.dest || '').trim();
     const itemIndex = Math.max(0, Number(a.itemIndex) || 0);
     if (!link || !dest) return { ok: false, message: '缺链接或保存路径' };
+    const platform = String(a.platform || '').slice(0, 24);
+    const kind = String(a.kind || '').slice(0, 24);
+
+    if (engine === 'manual') {
+      /* 同一条链接/同一保存位置的重下：复用旧记录，不堆重复行 */
+      const old = this.tasks.find((t) => engineOf(t) === 'manual' && t.link === link &&
+        t.dest === dest && (t.kind || '') === kind && t.status !== 'downloading');
+      if (old) {
+        old.status = 'downloading';
+        old.error = '';
+        old.received = 0;
+        old.total = Number(a.total) || 0;
+        old.title = String(a.title || old.title || '').slice(0, 160);
+        old.cover = String(a.cover || old.cover || '');
+        old.updatedAt = Date.now();
+        await this.save();
+        this.broadcast();
+        return { ok: true, task: this.public(old), reused: true };
+      }
+      const t = {
+        id: newId(),
+        engine: 'manual',
+        platform: platform,
+        kind: kind,
+        link: link,
+        dest: dest,
+        itemIndex: 0,
+        title: String(a.title || '未命名').slice(0, 160),
+        cover: String(a.cover || ''),
+        total: Number(a.total) || 0,
+        received: 0,
+        status: 'downloading',
+        error: '',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      this.tasks.unshift(t);
+      await this.save();
+      this.broadcast();
+      this.log('[队列] 记录 ' + t.title + ' → ' + t.dest);
+      return { ok: true, task: this.public(t) };
+    }
+
     /* 同一帖子同一个媒体同一个目标文件：已经在队列里就直接复用 */
-    const dup = this.tasks.find((t) => t.link === link && t.dest === dest &&
+    const dup = this.tasks.find((t) => engineOf(t) === 'telegramMt' && t.link === link && t.dest === dest &&
       (t.itemIndex || 0) === itemIndex && t.status !== 'done');
     if (dup) return { ok: true, task: this.public(dup), duplicate: true };
 
     const t = {
       id: newId(),
+      engine: 'telegramMt',
+      platform: platform || 'telegram',
+      kind: kind || 'media',
       link: link,
       dest: dest,
       itemIndex: itemIndex,
       title: String(a.title || 'Telegram').slice(0, 160),
+      cover: String(a.cover || ''),
       total: Number(a.total) || 0,
       received: 0,
       status: 'queued',
@@ -143,6 +210,25 @@ class DownloadQueue {
     this.broadcast();
     this.kick();
     this.log('[队列] 加入 ' + t.title + ' → ' + t.dest);
+    return { ok: true, task: this.public(t) };
+  }
+
+  /* 普通视频/图集任务的状态由渲染层回报；只允许改展示与收尾字段 */
+  async update(id, patch) {
+    const t = this.tasks.find((x) => x.id === id);
+    if (!t) return { ok: false, message: '任务不存在' };
+    if (engineOf(t) !== 'manual') return { ok: false, message: '只支持更新普通任务记录' };
+    const p = patch || {};
+    if (p.status && ['downloading', 'done', 'error'].includes(p.status)) t.status = p.status;
+    if (p.error !== undefined) t.error = String(p.error || '');
+    if (p.dest !== undefined && String(p.dest || '').trim()) t.dest = String(p.dest).trim();
+    if (p.received !== undefined) t.received = Number(p.received) || 0;
+    if (p.total !== undefined) t.total = Number(p.total) || 0;
+    if (p.cover !== undefined) t.cover = String(p.cover || '');
+    if (p.title !== undefined && String(p.title || '').trim()) t.title = String(p.title).trim().slice(0, 160);
+    t.updatedAt = Date.now();
+    await this.save();
+    this.broadcast();
     return { ok: true, task: this.public(t) };
   }
 
@@ -159,7 +245,7 @@ class DownloadQueue {
 
   async retry(id) {
     const t = this.tasks.find((x) => x.id === id);
-    if (!t || t.status === 'done') return { ok: false, message: '任务不可重试' };
+    if (!t || engineOf(t) !== 'telegramMt' || t.status === 'done') return { ok: false, message: '任务不可重试' };
     t.status = 'queued';
     t.error = '';
     t.updatedAt = Date.now();
@@ -182,6 +268,7 @@ class DownloadQueue {
     if (slots <= 0) return;
     for (const t of this.tasks) {
       if (slots <= 0) break;
+      if (engineOf(t) !== 'telegramMt') continue;
       if (t.status !== 'queued' || this.running.has(t.id)) continue;
       this.running.add(t.id);
       slots -= 1;

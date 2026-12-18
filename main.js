@@ -9,7 +9,7 @@
  *   视频  GET  https://api.bilibili.com/x/web-interface/view
  *         GET  https://api.bilibili.com/x/player/playurl (fnval=4048 DASH)
  * ============================================================ */
-const { app, BrowserWindow, ipcMain, session, dialog, shell, nativeImage, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, session, dialog, shell, nativeImage, Menu, clipboard } = require('electron');
 const { spawn, spawnSync, execSync } = require('child_process');
 const fs = require('fs');
 const fsp = require('fs/promises');
@@ -340,6 +340,7 @@ async function resolveShareLink(text) {
     title: d.title,
     owner: d.owner && d.owner.name,
     duration: d.duration,
+    cover: d.pic || '',
     pages: (d.pages || []).map((p) => ({ cid: p.cid, page: p.page, part: p.part, duration: p.duration })),
   };
 }
@@ -544,6 +545,36 @@ ipcMain.handle('video:cleanup', async (_e, files) => {
 });
 ipcMain.handle('video:ffmpeg-check', () => ({ ok: !!getFfmpegPath(), path: getFfmpegPath() || '' }));
 
+/* ---------- 剪贴板监听(仅读取文本,由渲染层判断是否为支持平台的链接) ---------- */
+const CLIPBOARD_TEXT_MAX = 4000;
+let clipboardTimer = null;
+let lastClipboardText = '';
+function readClipboardText() {
+  try {
+    return String(clipboard.readText() || '').slice(0, CLIPBOARD_TEXT_MAX);
+  } catch (e) {
+    return '';
+  }
+}
+function startClipboardWatch() {
+  if (clipboardTimer) return;
+  lastClipboardText = readClipboardText();
+  clipboardTimer = setInterval(() => {
+    const text = readClipboardText();
+    if (text === lastClipboardText) return;
+    lastClipboardText = text;
+    if (!text || !mainWin || mainWin.isDestroyed()) return;
+    try { mainWin.webContents.send('clipboard:text', text); } catch (e) { /* ignore */ }
+  }, 700);
+}
+function stopClipboardWatch() {
+  if (clipboardTimer) {
+    clearInterval(clipboardTimer);
+    clipboardTimer = null;
+  }
+}
+ipcMain.handle('clipboard:current', () => readClipboardText());
+
 /* ============================================================
  * 抖音视频下载(实验性 · 页面捕获直链)
  * 原理:解析分享链接得到视频 ID → 在内嵌窗口中打开 www.douyin.com
@@ -567,6 +598,7 @@ let dyCapWin = null;
 let dyCapUrls = [];
 let dyCapImages = [];
 let dyCapTitle = '';
+let dyCapCover = '';
 
 const dySleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -734,6 +766,7 @@ async function dyFetchWork(id, kind) {
   dyCapUrls = [];
   dyCapImages = [];
   dyCapTitle = '';
+  dyCapCover = '';
 
   if (dyCapWin && !dyCapWin.isDestroyed()) {
     try { dyCapWin.destroy(); } catch (e) { /* ignore */ }
@@ -837,6 +870,7 @@ async function dyFetchWork(id, kind) {
 
     dyAwemeBodies += 1;
     if (!dyCapTitle && aweme.desc) dyCapTitle = String(aweme.desc).slice(0, 120);
+    if (!dyCapCover) dyCapCover = dyShare.coverOf ? dyShare.coverOf(aweme) : '';
 
     // ---- 图集:一批图片地址在同一个响应里,一次拿全 ----
     var imgs = dyImages.fromAweme(aweme);
@@ -991,6 +1025,7 @@ async function dyFetchWork(id, kind) {
       return { url: u, kind: classifyDouyinUrl(u), br: brOf(u) };
     });
     if (!dyCapTitle) dyCapTitle = share.title || '';
+    if (!dyCapCover) dyCapCover = share.cover || '';
   }
 
   var fullUrls = [];
@@ -1008,10 +1043,10 @@ async function dyFetchWork(id, kind) {
   var audioUrls = fullUrls.length ? [] : audioOnly.map(function (x) { return x.url; });
   var result;
   if (dyCapImages.length) {
-    result = { ok: true, kind: 'images', images: dyCapImages, title: dyCapTitle || ('抖音图集 ' + id) };
+    result = { ok: true, kind: 'images', images: dyCapImages, title: dyCapTitle || ('抖音图集 ' + id), cover: dyCapCover || '' };
     dyVideoLog('捕获完成:图集 ' + dyCapImages.length + ' 张,标题=' + result.title);
   } else if (videoUrls.length) {
-    result = { ok: true, kind: 'video', videoUrls: videoUrls, audioUrls: audioUrls, title: dyCapTitle || ('抖音视频 ' + id) };
+    result = { ok: true, kind: 'video', videoUrls: videoUrls, audioUrls: audioUrls, title: dyCapTitle || ('抖音视频 ' + id), cover: dyCapCover || '' };
     dyVideoLog('捕获完成:完整直链 ' + fullUrls.length + ' 条,纯视频 ' + videoOnly.length + ' 条,纯音频 ' + audioOnly.length + ' 条,标题=' + result.title);
   } else {
     result = { ok: false, message: '获取内容超时(180 秒)。请在窗口内登录后重试,或该作品不可公开访问' };
@@ -1543,12 +1578,24 @@ const dlQueue = new DownloadQueue({
 
 ipcMain.handle('queue:list', () => dlQueue.list());
 ipcMain.handle('queue:add', (_e, args) => dlQueue.add(args));
+ipcMain.handle('queue:update', (_e, id, patch) => dlQueue.update(id, patch));
 ipcMain.handle('queue:remove', (_e, id) => dlQueue.remove(id));
 ipcMain.handle('queue:retry', (_e, id) => dlQueue.retry(id));
 ipcMain.handle('queue:clear-done', () => dlQueue.clearDone());
 ipcMain.handle('queue:open', async (_e, p) => {
-  const r = await shell.openPath(String(p || ''));
-  return { ok: !r, message: r };
+  const target = String(p || '').trim();
+  if (!target) return { ok: false, message: '缺少路径' };
+  try {
+    if (!fs.existsSync(target)) return { ok: false, message: '文件已不存在' };
+    if (fs.statSync(target).isDirectory()) {
+      const err = await shell.openPath(target);
+      return { ok: !err, message: err || '' };
+    }
+    shell.showItemInFolder(target);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, message: (e && e.message) || String(e) };
+  }
 });
 
 /* ============================================================
@@ -1930,6 +1977,7 @@ function runDiagnose() {
 }
 
 app.on('before-quit', () => {
+  stopClipboardWatch();
   // 退出前落盘索引 + 还原系统代理,避免残留 127.0.0.1:8899 导致断网
   try { wxv.shutdown(); } catch (e) { /* ignore */ }
   // 队列进度是节流写盘的，退出时补一次，别让最后几秒白下
@@ -1997,6 +2045,7 @@ if (!gotTheLock) {
     const tglProbeIdx = process.argv.indexOf('--tglocal-probe');
     if (tglProbeIdx >= 0) { runTglocalProbe(process.argv[tglProbeIdx + 1] || ''); return; }
     createMainWindow();
+    startClipboardWatch();
     /* 恢复上次的队列：链接还在、.part 还在，1.5 秒后自动接着下 */
     dlQueue.load().catch((e) => dyVideoLog('[队列] 恢复失败:' + ((e && e.message) || e)));
   });
