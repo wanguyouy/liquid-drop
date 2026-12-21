@@ -48,6 +48,33 @@ check('视频封面取 origin_cover',
   dyFetch.coverOf({ video: { origin_cover: { url_list: ['https://p3.douyinpic.com/cover.jpg'] } } }) === 'https://p3.douyinpic.com/cover.jpg');
 check('图集封面回退到首张干净图', dyFetch.coverOf({ images: [realItem] }) === cleanJpg);
 
+/* 单图配乐图文:video.play_addr 里是 playwm 包着的 ies-music mp3,要还原成直链 */
+const musicMp3 = 'https://sf6-cdn-tos.douyinstatic.com/obj/ies-music/7453000189339585334.mp3';
+const musicHtml = '<script>window._ROUTER_DATA = ' + JSON.stringify({
+  loaderData: {
+    'note_(1)/page': {
+      videoInfoRes: {
+        item_list: [{
+          aweme_id: '9000000000000000001', aweme_type: 2, desc: '单图配乐测试',
+          images: [realItem],
+          video: {
+            duration: 0, bit_rate: null,
+            play_addr: {
+              uri: musicMp3,
+              url_list: ['https://aweme.snssdk.com/aweme/v1/playwm/?video_id=' + musicMp3 + '&ratio=720p&line=0'],
+            },
+          },
+        }],
+      },
+    },
+  },
+}) + ';</script>';
+const musicParsed = dyFetch.parseShareHtml(musicHtml, '9000000000000000001', 'note');
+check('单图配乐仍识别为图集并提取直链 mp3',
+  musicParsed.ok && musicParsed.kind === 'images' && musicParsed.images.length === 1 &&
+    musicParsed.audioUrls.length === 1 && musicParsed.audioUrls[0] === musicMp3,
+  JSON.stringify({ kind: musicParsed.kind, audioUrls: musicParsed.audioUrls }));
+
 (async () => {
   const hits = [];
   const jpg = Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer.alloc(1024, 1)]);

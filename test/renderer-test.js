@@ -403,11 +403,22 @@ function makeBili(log) {
       log.lastDyResolve = text;
       return ok({ ok: true, id: '1234567890123456789', kind: 'note' });
     },
-    fetchDyVideo: () => ok({
+    fetchDyVideo: () => ok(log.dyFetchResult || {
       ok: true, kind: 'images', title: '抖音图集测试',
       images: [['https://p3.douyinpic.com/1.jpg'], ['https://p3.douyinpic.com/2.jpg']],
       cover: 'https://p3.douyinpic.com/1.jpg',
     }),
+    downloadDyVideo: (args) => {
+      log.lastDyVideo = args;
+      if (args.parts) {
+        const files = [];
+        if (args.parts.image) files.push(args.destDir + '\\p.jpg');
+        if (args.parts.mp3) files.push(args.destDir + '\\p.mp3');
+        if (args.parts.mp4) files.push(args.destDir + '\\p.mp4');
+        return ok({ ok: true, files: files, dir: args.destDir, dest: files.length === 1 ? files[0] : args.destDir });
+      }
+      return ok({ ok: true, dest: args.dest });
+    },
     downloadDyImages: (args) => {
       log.lastDyImages = args;
       return ok({ ok: true, dir: 'D:\\图集\\抖音图集测试', saved: args.images.length, failed: 0 });
@@ -472,6 +483,7 @@ function makeBili(log) {
     onWxvCaptured: noop, onWxvLog: noop, onWxvStatus: noop, onWxvFeed: noop,
     onEmojiLog: noop, onEmojiProgress: noop, onEmojiDone: noop,
     updateCheck: () => ok({ ok: true, updateAvailable: false, currentVersion: '1.0.1' }),
+    updatePendingNotes: () => ok({ ok: false }),
     onUpdateProgress: (cb) => { log.updateProgress = cb; },
     clipboardRead: () => ok(log.clipboardText || ''),
     onClipboardText: (cb) => { log.clipboardCb = cb; },
@@ -803,6 +815,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   evalIn("document.getElementById('parseBtn').click()");
   await wait(100);
   check('抖音图集解析出张数', /2 张/.test(st('vMeta')), st('vMeta'));
+  check('普通图集不显示 图/MP3/MP4 选项', has('dyPartsWrap', 'hidden'), '');
   evalIn("document.getElementById('downloadBtn').click()");
   await wait(100);
   const dyAdd = (log.queueAdds || []).find((a) => a.engine === 'manual');
@@ -813,6 +826,45 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check('抖音图集完成后目录收尾为实际子目录',
     !!(log.queueUpdates || []).some((u) => u.patch && u.patch.status === 'done' && u.patch.dest === 'D:\\图集\\抖音图集测试'),
     JSON.stringify(log.queueUpdates));
+
+  /* 12f. 抖音单图配乐:显示 图/MP3/MP4 三个复选框,按勾选保存 */
+  log.dyFetchResult = {
+    ok: true, kind: 'video', title: '单图配乐测试', videoUrls: [],
+    audioUrls: ['https://sf6-cdn-tos.douyinstatic.com/obj/ies-music/123.mp3'],
+    imageUrls: ['https://p26-sign.douyinpic.com/a.jpg'],
+    cover: 'https://p26-sign.douyinpic.com/a.jpg',
+  };
+  log.queueAdds = []; log.queueUpdates = []; log.queueTasks = []; log.manualSeq = 0;
+  log.lastDyVideo = null;
+  const slideLink = 'https://v.douyin.com/6XmJcYg2al4/';
+  evalIn("var si=document.getElementById('shareInput'); si.value='" + slideLink + "'; si.dispatchEvent({type:'input'})");
+  evalIn("document.getElementById('parseBtn').click()");
+  await wait(100);
+  check('抖音单图配乐显示图/MP3/MP4选项',
+    !has('dyPartsWrap', 'hidden') &&
+      evalIn("document.getElementById('dyPartImg').checked") === false &&
+      evalIn("document.getElementById('dyPartMp3').checked") === false &&
+      evalIn("document.getElementById('dyPartMp4').checked") === true,
+    st('vMeta'));
+  evalIn("document.getElementById('dyPartMp4').checked=false; document.getElementById('downloadBtn').click()");
+  await wait(30);
+  check('单图配乐全不勾选时提示至少选一项', /请至少勾选/.test(st('dlStatus')), st('dlStatus'));
+  evalIn("document.getElementById('dyPartImg').checked=true; document.getElementById('dyPartMp3').checked=true; document.getElementById('dyPartMp4').checked=true; document.getElementById('downloadBtn').click()");
+  await wait(100);
+  const slideArgs = log.lastDyVideo || {};
+  check('单图配乐下载传目录与三项勾选',
+    slideArgs.destDir === 'D:\\图集' && slideArgs.dest === '' &&
+      slideArgs.parts && slideArgs.parts.image === true && slideArgs.parts.mp3 === true && slideArgs.parts.mp4 === true &&
+      Array.isArray(slideArgs.imageUrls) && slideArgs.imageUrls.length === 1 &&
+      Array.isArray(slideArgs.audioUrls) && slideArgs.audioUrls.length === 1,
+    JSON.stringify(slideArgs));
+  check('单图配乐保存结果显示文件数', /已保存 3 个文件到:D:\\图集/.test(st('dlStatus')), st('dlStatus'));
+  const slideAdd = (log.queueAdds || []).find((a) => a.engine === 'manual');
+  check('单图配乐记为视频队列任务',
+    !!(slideAdd && slideAdd.platform === 'douyin' && slideAdd.kind === 'video' && slideAdd.link === slideLink),
+    JSON.stringify(slideAdd));
+  log.dyFetchResult = null;
+  log.lastDyVideo = null;
 
   /* 13. 侧栏导航：切模块只显示对应视图，自动展开其中的折叠卡
      （假 DOM 不支持属性选择器，用 .cls 遍历代替） */
@@ -878,6 +930,34 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   check('已是最新版本时隐藏安装按钮并提示',
     has('installUpdateBtn', 'hidden') && /已是最新版本 v1\.0\.2/.test(st('updateStatus')),
     st('updateStatus'));
+
+  /* 16b. 更新完成后首次启动:弹出更新日志,正文按纯文本渲染 */
+  sandbox.window.bili.updatePendingNotes = () => ok({
+    ok: true, version: '1.0.2', fromVersion: '1.0.1',
+    publishedAt: '2026-12-21T12:00:00Z',
+    notes: '- 新增单图配乐导出\r\n- 修复图集原图下载',
+  });
+  evalIn('maybeShowUpdateNotes()');
+  await wait(30);
+  check('启动时读取待展示更新日志并弹窗',
+    !has('updateNotesModal', 'hidden') && st('updateNotesTitle') === '已更新至 v1.0.2' &&
+      /v1\.0\.1 → v1\.0\.2/.test(st('updateNotesMeta')) && /2026-12-21/.test(st('updateNotesMeta')) &&
+      st('updateNotesBody') === '- 新增单图配乐导出\n- 修复图集原图下载',
+    st('updateNotesTitle') + ' | ' + st('updateNotesMeta') + ' | ' + st('updateNotesBody'));
+  evalIn("document.getElementById('updateNotesClose').click()");
+  check('点关闭按钮隐藏更新日志弹窗', has('updateNotesModal', 'hidden'));
+  sandbox.window.bili.updatePendingNotes = () => ok({
+    ok: true, version: '1.0.2', fromVersion: '1.0.1',
+    notes: '<img src=x onerror=alert(1)>',
+  });
+  evalIn('maybeShowUpdateNotes()');
+  await wait(30);
+  check('更新日志里的 HTML 只当纯文本显示',
+    !has('updateNotesModal', 'hidden') && st('updateNotesBody') === '<img src=x onerror=alert(1)>' &&
+      evalIn("document.getElementById('updateNotesBody').querySelector('img') === null"),
+    st('updateNotesBody'));
+  evalIn("document.getElementById('updateNotesModal').click()");
+  check('点遮罩关闭更新日志弹窗', has('updateNotesModal', 'hidden'));
 
   /* 17. 剪贴板识别:只填支持的链接,不覆盖用户输入/聚焦内容/下载中内容 */
   const sendClip = (t) => log.clipboardCb(t);

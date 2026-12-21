@@ -182,6 +182,57 @@ function launchInstaller(installerPath) {
   }
 }
 
+/* 更新安装前把更新日志写到 userData，新版本首次启动时读一次并弹窗 */
+const PENDING_FILE = 'update-pending.json';
+const stripV = (v) => String(v || '').trim().replace(/^v/i, '');
+
+function savePendingUpdate(userDataDir, info) {
+  const dir = String(userDataDir || '');
+  if (!dir) return false;
+  const d = info || {};
+  const payload = {
+    fromVersion: stripV(d.fromVersion),
+    toVersion: stripV(d.toVersion),
+    releaseName: String(d.releaseName || ''),
+    publishedAt: String(d.publishedAt || ''),
+    notes: String(d.notes || ''),
+    savedAt: new Date().toISOString(),
+  };
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, PENDING_FILE), JSON.stringify(payload), 'utf8');
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function takePendingUpdate(userDataDir, currentVersion) {
+  const dir = String(userDataDir || '');
+  if (!dir) return null;
+  const file = path.join(dir, PENDING_FILE);
+  try {
+    if (!fs.existsSync(file)) return null;
+    let d = null;
+    try { d = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { d = null; }
+    fs.rmSync(file, { force: true });
+    if (!d) return null;
+    const cur = stripV(currentVersion);
+    const to = stripV(d.toVersion);
+    if (!cur || !to || to !== cur) return null;
+    return {
+      ok: true,
+      version: cur,
+      fromVersion: stripV(d.fromVersion),
+      releaseName: String(d.releaseName || ''),
+      publishedAt: String(d.publishedAt || ''),
+      notes: String(d.notes || ''),
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
 module.exports = {
   GITEE_OWNER,
   GITEE_REPO,
@@ -192,4 +243,6 @@ module.exports = {
   checkForUpdates,
   downloadInstaller,
   launchInstaller,
+  savePendingUpdate,
+  takePendingUpdate,
 };

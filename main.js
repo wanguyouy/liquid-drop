@@ -182,6 +182,33 @@ function muxVideo(videoPath, audioPath, outPath) {
   });
 }
 
+/* 抖音单图配乐作品没有视频流:把静态图铺满配乐时长合成一个 MP4。
+   1fps 足够(画面静止),226 秒的配乐约 8 秒编码完。 */
+function imageAudioToVideo(imagePath, audioPath, outPath) {
+  const ff = getFfmpegPath();
+  if (!ff) return Promise.resolve({ ok: false, message: ffmpegMissingMessage() });
+  return new Promise((resolve) => {
+    const p = spawn(
+      ff,
+      ['-y', '-loglevel', 'error', '-loop', '1', '-framerate', '1', '-i', imagePath,
+        '-i', audioPath, '-vf', 'scale=720:-2', '-c:v', 'libx264', '-preset', 'veryfast',
+        '-tune', 'stillimage', '-pix_fmt', 'yuv420p', '-r', '1', '-c:a', 'aac', '-b:a', '128k',
+        '-shortest', '-movflags', '+faststart', outPath],
+      { windowsHide: true }
+    );
+    let err = '';
+    p.stderr.on('data', (d) => {
+      err += String(d);
+      if (err.length > 8000) err = err.slice(-4000);
+    });
+    p.on('error', (e) => { ffmpegReset(); resolve({ ok: false, message: 'ffmpeg 启动失败(' + String(ff || '') + '):' + e.message }); });
+    p.on('close', (code) => {
+      if (code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > 0) resolve({ ok: true });
+      else resolve({ ok: false, message: err || 'ffmpeg 退出码 ' + code });
+    });
+  });
+}
+
 /* 从视频里抽首帧当缩略图。实测视频号 MP4 是 faststart(moov 在头),
    只给前 512KB 也能解出画面,所以封面不需要下载完整视频。
    顺带把时长/分辨率一起读出来 —— ffmpeg 的 stderr 里本来就有 Duration,
@@ -597,6 +624,7 @@ const tgMtp = require('./telegram-mtproto');
 let dyCapWin = null;
 let dyCapUrls = [];
 let dyCapImages = [];
+let dyCapAudios = [];
 let dyCapTitle = '';
 let dyCapCover = '';
 
@@ -765,6 +793,7 @@ async function dyFetchWork(id, kind) {
   dyVideoLog('捕获:打开页面 ' + dyPageUrl(kind) + ' (kind=' + (kind || '未知') + ')');
   dyCapUrls = [];
   dyCapImages = [];
+  dyCapAudios = [];
   dyCapTitle = '';
   dyCapCover = '';
 
@@ -880,8 +909,13 @@ async function dyFetchWork(id, kind) {
     }
 
     // ---- 视频:取最高码率的 play_addr ----
-    // 图文作品的 video 字段是空壳(有时塞的是配乐地址),别当视频交出去
-    if (imgs.length) return;
+    // 图文作品的 video 字段是空壳(有时塞的是配乐地址),别当视频交出去;
+    // 配乐单独留下,单图配乐作品下载时会和图片合成视频
+    if (imgs.length) {
+      var aud = dyShare.musicAudioUrlsOf ? dyShare.musicAudioUrlsOf(aweme) : [];
+      if (aud.length) dyCapAudios = aud;
+      return;
+    }
     var v = aweme.video;
     if (!v || dyCapUrls.length >= 3) return;
     var url = '';
@@ -1021,6 +1055,7 @@ async function dyFetchWork(id, kind) {
   if (share && share.ok && !dyCapImages.length && !dyCapUrls.length) {
     dyVideoLog('分享页先返回,采用分享页结果');
     dyCapImages = share.images || [];
+    dyCapAudios = share.audioUrls || [];
     dyCapUrls = (share.videoUrls || []).map(function (u) {
       return { url: u, kind: classifyDouyinUrl(u), br: brOf(u) };
     });
@@ -1042,7 +1077,15 @@ async function dyFetchWork(id, kind) {
   var videoUrls = fullUrls.length ? fullUrls.map(function (x) { return x.url; }) : videoOnly.map(function (x) { return x.url; });
   var audioUrls = fullUrls.length ? [] : audioOnly.map(function (x) { return x.url; });
   var result;
-  if (dyCapImages.length) {
+  if (dyCapImages.length === 1 && dyCapAudios.length) {
+    result = {
+      ok: true, kind: 'video', videoUrls: [], audioUrls: dyCapAudios,
+      imageUrls: dyCapImages[0],
+      title: dyCapTitle || ('抖音图文 ' + id),
+      cover: dyCapCover || (dyCapImages[0] || [])[0] || '',
+    };
+    dyVideoLog('捕获完成:单图配乐,将用图片+配乐合成视频,标题=' + result.title);
+  } else if (dyCapImages.length) {
     result = { ok: true, kind: 'images', images: dyCapImages, title: dyCapTitle || ('抖音图集 ' + id), cover: dyCapCover || '' };
     dyVideoLog('捕获完成:图集 ' + dyCapImages.length + ' 张,标题=' + result.title);
   } else if (videoUrls.length) {
@@ -1064,10 +1107,81 @@ ipcMain.handle('dyvideo:fetch', function (_e, id, kind) {
   return dyFetchWork(id, kind);
 });
 
-ipcMain.handle('dyvideo:download', async (_e, { key, videoUrls, audioUrls, dest, title }) => {
+ipcMain.handle('dyvideo:download', async (_e, { key, videoUrls, audioUrls, imageUrls, dest, destDir, title, parts }) => {
   var tmpV = null;
   var tmpA = null;
+  var tmpI = null;
   try {
+    const slideshow = Array.isArray(imageUrls) && imageUrls.length > 0;
+    if (slideshow) {
+      const p = parts || {};
+      const wantImage = p.image === true;
+      const wantMp3 = p.mp3 === true;
+      const wantMp4 = parts ? p.mp4 === true : true;
+      if (!wantImage && !wantMp3 && !wantMp4) throw new Error('请至少勾选 图 / MP3 / MP4 中的一项');
+      if (!audioUrls || !audioUrls.length) throw new Error('缺少配乐地址');
+      const outDir = String(destDir || '').trim();
+      if (!outDir) throw new Error('未指定保存目录');
+      await fsp.mkdir(outDir, { recursive: true });
+      const base = dyImages.safeName(title || '抖音图文');
+      const outBase = (ext) => {
+        let p2 = path.join(outDir, base + ext);
+        let n = 2;
+        while (fs.existsSync(p2)) p2 = path.join(outDir, base + ' (' + n++ + ')' + ext);
+        return p2;
+      };
+      dyVideoLog('开始下载单图配乐:图=' + wantImage + ' MP3=' + wantMp3 + ' MP4=' + wantMp4 + ' 目录=' + outDir);
+      const headers = { 'User-Agent': DY_MOBILE_UA, Referer: 'https://www.douyin.com/', Range: 'bytes=0-' };
+      let imgBuf = null;
+      let imgExt = '';
+      if (wantImage || wantMp4) {
+        const ri = await dyImages.fetchOne(imageUrls, { ua: DY_MOBILE_UA, timeout: 30000 });
+        if (!ri.ok) throw new Error('配图下载失败:' + ri.message);
+        imgBuf = ri.buf;
+        imgExt = ri.ext;
+      }
+      let audioTmp = '';
+      if (wantMp3 || wantMp4) {
+        tmpA = path.join(outDir, '.' + base + '.' + Date.now() + '.a.part');
+        const ra = await downloadStream(audioUrls, tmpA, key, headers);
+        if (!ra.ok) throw new Error('配乐下载失败:' + ra.message);
+        audioTmp = tmpA;
+      }
+      const files = [];
+      if (wantImage) {
+        const f = outBase(imgExt);
+        await fsp.writeFile(f, imgBuf);
+        files.push(f);
+      }
+      if (wantMp3) {
+        const f = outBase('.mp3');
+        if (wantMp4) await fsp.copyFile(audioTmp, f);
+        else {
+          try {
+            await fsp.rename(audioTmp, f);
+          } catch (e) {
+            await fsp.copyFile(audioTmp, f);
+            await fsp.rm(audioTmp, { force: true });
+          }
+          tmpA = null;
+          audioTmp = '';
+        }
+        files.push(f);
+      }
+      if (wantMp4) {
+        tmpI = path.join(outDir, '.' + base + '.' + Date.now() + '.i' + imgExt);
+        await fsp.writeFile(tmpI, imgBuf);
+        const mp4 = outBase('.mp4');
+        dyVideoLog('配图+配乐下载完成,开始合成视频…');
+        const m = await imageAudioToVideo(tmpI, audioTmp, mp4);
+        if (!m.ok) throw new Error('合成视频失败:' + m.message);
+        files.push(mp4);
+      }
+      if (tmpA) { await fsp.rm(tmpA, { force: true }); tmpA = null; }
+      if (tmpI) { await fsp.rm(tmpI, { force: true }); tmpI = null; }
+      dyVideoLog('下载完成 ' + files.join(' | '));
+      return { ok: true, files: files, dir: outDir, dest: files.length === 1 ? files[0] : outDir };
+    }
     if (!dest) {
       const dir = app.getPath('downloads');
       const base = dyImages.safeName('抖音_' + (title || 'video'));
@@ -1078,7 +1192,6 @@ ipcMain.handle('dyvideo:download', async (_e, { key, videoUrls, audioUrls, dest,
         fn += 1;
       }
     }
-    tmpV = dest + '.v.part';
     tmpA = dest + '.a.part';
     dyVideoLog('开始下载,视频直链:' + String((videoUrls && videoUrls[0]) || '') + ' | 音频直链:' + String((audioUrls && audioUrls[0]) || '无') + ' | 目标:' + dest);
   // aweme/v1/play 这类播放接口只认移动端 UA,桌面 UA 会 403
@@ -1088,6 +1201,7 @@ ipcMain.handle('dyvideo:download', async (_e, { key, videoUrls, audioUrls, dest,
     Referer: 'https://www.douyin.com/',
     Range: 'bytes=0-',
   };
+    tmpV = dest + '.v.part';
     const rv = await downloadStream(videoUrls, tmpV, key, headers);
     if (!rv.ok) throw new Error('视频流下载失败:' + rv.message);
     if (audioUrls && audioUrls.length) {
@@ -1109,6 +1223,7 @@ ipcMain.handle('dyvideo:download', async (_e, { key, videoUrls, audioUrls, dest,
   } catch (e) {
     if (tmpV) { try { await fsp.rm(tmpV, { force: true }); } catch (_) { /* ignore */ } }
     if (tmpA) { try { await fsp.rm(tmpA, { force: true }); } catch (_) { /* ignore */ } }
+    if (tmpI) { try { await fsp.rm(tmpI, { force: true }); } catch (_) { /* ignore */ } }
     const msg = (e && e.message) || String(e);
     dyVideoLog('下载失败:' + msg);
     return { ok: false, message: msg };
@@ -1918,7 +2033,18 @@ ipcMain.handle('update:download', async (_e, version) => {
         percent: p.percent,
       }),
     });
-    if (r.ok) downloadedUpdate = { version: info.latestVersion, path: r.path, bytes: r.bytes, filename: r.filename };
+    if (r.ok) {
+      downloadedUpdate = {
+        version: info.latestVersion,
+        path: r.path,
+        bytes: r.bytes,
+        filename: r.filename,
+        fromVersion: app.getVersion(),
+        releaseName: info.releaseName,
+        publishedAt: info.publishedAt,
+        notes: info.notes,
+      };
+    }
     return r;
   } catch (e) {
     return { ok: false, message: (e && e.message) || String(e) };
@@ -1935,10 +2061,25 @@ ipcMain.handle('update:install', async () => {
     const r = updater.launchInstaller(downloadedUpdate.path);
     if (!r.ok) return r;
     const version = downloadedUpdate.version;
+    updater.savePendingUpdate(app.getPath('userData'), {
+      fromVersion: downloadedUpdate.fromVersion || app.getVersion(),
+      toVersion: version,
+      releaseName: downloadedUpdate.releaseName,
+      publishedAt: downloadedUpdate.publishedAt,
+      notes: downloadedUpdate.notes,
+    });
     setTimeout(() => { try { app.quit(); } catch (e) { /* ignore */ } }, 400);
     return { ok: true, version: version };
   } catch (e) {
     return { ok: false, message: (e && e.message) || String(e) };
+  }
+});
+
+ipcMain.handle('update:pending-notes', async () => {
+  try {
+    return updater.takePendingUpdate(app.getPath('userData'), app.getVersion()) || { ok: false };
+  } catch (e) {
+    return { ok: false };
   }
 });
 

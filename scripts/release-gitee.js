@@ -4,6 +4,7 @@
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
 const OWNER = 'wdagr';
@@ -30,6 +31,14 @@ function api(pathname, opts) {
   });
 }
 
+function defaultNotes(tag) {
+  try {
+    const out = execFileSync('git', ['log', '-8', '--pretty=format:- %s'], { cwd: ROOT, encoding: 'utf8' }).trim();
+    if (out) return out;
+  } catch (e) { /* ignore */ }
+  return 'Liquid Drop ' + tag + ' Windows 安装包';
+}
+
 async function main() {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const version = pkg.version;
@@ -39,7 +48,7 @@ async function main() {
     console.error('未找到安装包：' + installer + '\n请先运行 npm run dist');
     process.exit(1);
   }
-  const notes = process.env.RELEASE_NOTES || ('Liquid Drop ' + tag + ' Windows 安装包');
+  const notes = process.env.RELEASE_NOTES || defaultNotes(tag);
 
   let releases = [];
   try { releases = await api('/repos/' + OWNER + '/' + REPO + '/releases?per_page=100'); } catch (e) { releases = []; }

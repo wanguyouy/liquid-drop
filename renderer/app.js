@@ -113,6 +113,8 @@ async function parseShare() {
   $('biliOptions').classList.add('hidden');
   const coverWrap = $('coverWrap');
   if (coverWrap) coverWrap.classList.add('hidden');
+  const dyPartsWrap = $('dyPartsWrap');
+  if (dyPartsWrap) dyPartsWrap.classList.add('hidden');
   biliVideo = null; biliPlay = null; dyVideo = null; apVideo = null; tgVideo = null; wxArticle = null;
   tgLastMt = null;
   const retryBtn = $('retryBtn');
@@ -230,10 +232,18 @@ async function parseDouyin(text) {
     $('vMeta').textContent = '抖音图集 · ' + cap.images.length + ' 张';
     renderImgStrip(cap.images);
     $('downloadBtn').textContent = '选择文件夹并保存图集';
+    const partsWrap = $('dyPartsWrap');
+    if (partsWrap) partsWrap.classList.add('hidden');
   } else {
-    dyVideo = { kind: 'video', videoUrls: cap.videoUrls, audioUrls: cap.audioUrls, title: cap.title, cover: cover };
+    dyVideo = {
+      kind: 'video', videoUrls: cap.videoUrls, audioUrls: cap.audioUrls,
+      imageUrls: cap.imageUrls || [], title: cap.title, cover: cover,
+    };
+    const slideshow = Array.isArray(cap.imageUrls) && cap.imageUrls.length > 0;
+    const partsWrap = $('dyPartsWrap');
+    if (partsWrap) partsWrap.classList.toggle('hidden', !slideshow);
     $('vTitle').textContent = cap.title;
-    $('vMeta').textContent = '抖音 · ID ' + rr.id;
+    $('vMeta').textContent = slideshow ? '抖音 · 单图配乐' : '抖音 · ID ' + rr.id;
     renderImgStrip([]);
     $('downloadBtn').textContent = '选择保存位置并下载';
   }
@@ -944,27 +954,60 @@ async function startBiliDownload() {  const vids = biliPlay.videos;
 
 async function startDouyinDownload() {
   const v = dyVideo;
-  let savePath = await window.bili.pickSave(sanitizeName(v.title) + '.mp4');
-  if (!savePath) return;
-  if (!/\.mp4$/i.test(savePath)) savePath += '.mp4';
+  const slideshow = Array.isArray(v.imageUrls) && v.imageUrls.length > 0;
+  let savePath = '';
+  let destDir = '';
+  let parts = null;
+  if (slideshow) {
+    parts = {
+      image: !!($('dyPartImg') && $('dyPartImg').checked),
+      mp3: !!($('dyPartMp3') && $('dyPartMp3').checked),
+      mp4: !!($('dyPartMp4') && $('dyPartMp4').checked),
+    };
+    if (!parts.image && !parts.mp3 && !parts.mp4) {
+      dlStatus('请至少勾选 图 / MP3 / MP4 中的一项');
+      return;
+    }
+    destDir = await window.bili.pickDir('选择保存文件夹（图 / MP3 / MP4 将保存在此）');
+    if (!destDir) return;
+    savePath = destDir;
+  } else {
+    savePath = await window.bili.pickSave(sanitizeName(v.title) + '.mp4');
+    if (!savePath) return;
+    if (!/\.mp4$/i.test(savePath)) savePath += '.mp4';
+  }
   dlRunning = true;
   $('downloadBtn').disabled = true;
   $('parseBtn').disabled = true;
   setDlBar(0);
-  dlStatus('下载中…');
+  dlStatus(slideshow ? '下载配图与配乐…' : '下载中…');
   manualTaskId = await addManualTask({
     platform: 'douyin', kind: 'video', link: taskLinkOf(), dest: savePath,
     title: v.title, cover: parsedCover(),
   });
   manualTaskKind = 'video';
   try {
-    const r = await window.bili.downloadDyVideo({ key: 'dyv', videoUrls: v.videoUrls, audioUrls: v.audioUrls, dest: savePath, title: v.title });
+    const args = {
+      key: 'dyv', videoUrls: v.videoUrls, audioUrls: v.audioUrls,
+      imageUrls: v.imageUrls || [], dest: slideshow ? '' : savePath, title: v.title,
+    };
+    if (slideshow) {
+      args.destDir = destDir;
+      args.parts = parts;
+    }
+    const r = await window.bili.downloadDyVideo(args);
     if (!r.ok) throw new Error(r.message);
     setDlBar(100);
-    dlStatus('✅ 已保存:' + (r.dest || savePath));
+    const finalDest = r.dest || savePath;
+    if (slideshow) {
+      const files = Array.isArray(r.files) ? r.files : [];
+      dlStatus('✅ 已保存 ' + files.length + ' 个文件到:' + (r.dir || destDir));
+    } else {
+      dlStatus('✅ 已保存:' + finalDest);
+    }
     if (manualTaskId) {
       const done = finishedTaskBytes(manualTaskId);
-      await updateManualTask(manualTaskId, { status: 'done', dest: r.dest || savePath, received: done, total: done });
+      await updateManualTask(manualTaskId, { status: 'done', dest: finalDest, received: done, total: done });
     }
   } catch (e) {
     const msg = (e && e.message) || String(e);
@@ -1105,6 +1148,52 @@ async function installUpdate() {
   }
 }
 
+/* ---------- 更新日志弹窗 ---------- */
+function closeUpdateNotes() {
+  const modal = $('updateNotesModal');
+  if (modal) modal.classList.add('hidden');
+}
+
+function fmtUpdateDate(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s.slice(0, 10);
+  const pad = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+}
+
+async function maybeShowUpdateNotes() {
+  if (!window.bili.updatePendingNotes) return;
+  try {
+    const r = await window.bili.updatePendingNotes();
+    if (!r || !r.ok) return;
+    const modal = $('updateNotesModal');
+    if (!modal) return;
+    const version = String(r.version || r.toVersion || '').replace(/^v/i, '');
+    const fromVersion = String(r.fromVersion || '').replace(/^v/i, '');
+    const title = $('updateNotesTitle');
+    if (title) title.textContent = version ? '已更新至 v' + version : '更新完成';
+    const meta = $('updateNotesMeta');
+    if (meta) {
+      const parts = [];
+      if (fromVersion && version) parts.push('v' + fromVersion + ' → v' + version);
+      else if (version) parts.push('v' + version);
+      const date = fmtUpdateDate(r.publishedAt);
+      if (date) parts.push(date);
+      meta.textContent = parts.join(' · ');
+    }
+    const body = $('updateNotesBody');
+    if (body) {
+      const notes = String(r.notes || '').replace(/\r\n?/g, '\n').trim();
+      body.textContent = notes || '本次更新没有提供更新日志。';
+    }
+    modal.classList.remove('hidden');
+  } catch (e) {
+    /* ignore */
+  }
+}
+
 /* ---------- 剪贴板链接识别 ---------- */
 let clipboardSeen = '';
 let lastAutoFilled = null;
@@ -1135,6 +1224,15 @@ const updateCheckBtn = $('checkUpdateBtn');
 if (updateCheckBtn) updateCheckBtn.addEventListener('click', () => checkUpdate(true));
 const updateInstallBtn = $('installUpdateBtn');
 if (updateInstallBtn) updateInstallBtn.addEventListener('click', installUpdate);
+const updateNotesModal = $('updateNotesModal');
+if (updateNotesModal) updateNotesModal.addEventListener('click', (e) => { if (e.target === updateNotesModal) closeUpdateNotes(); });
+const updateNotesClose = $('updateNotesClose');
+if (updateNotesClose) updateNotesClose.addEventListener('click', closeUpdateNotes);
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const modal = $('updateNotesModal');
+  if (modal && !modal.classList.contains('hidden')) closeUpdateNotes();
+});
 if (window.bili.onUpdateProgress) window.bili.onUpdateProgress((p) => {
   if (!p || updateDownloaded || !updateInfo || String(p.version) !== String(updateInfo.latestVersion)) return;
   const label = p.total ? p.percent + '%' : fmtSize(p.received || 0);
@@ -1206,6 +1304,7 @@ window.bili.onLoginSuccess((info) => setAccount(info));
   const info = await window.bili.checkLogin();
   setAccount(info);
   await refreshQueue();
+  maybeShowUpdateNotes();
   /* 侧边栏导航：一次只显示一个工作区；记住上次停在哪个模块 */
   const navMap = { download: 'navDownload', tglocal: 'navTglocal', wx: 'navWx', emoji: 'navEmoji' };
   const viewMap = { download: 'viewDownload', tglocal: 'viewTglocal', wx: 'viewWx', emoji: 'viewEmoji' };

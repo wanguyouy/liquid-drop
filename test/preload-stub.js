@@ -70,6 +70,7 @@ window.bili = {
   updateCheck: () => ok({ ok: true, updateAvailable: false, currentVersion: '1.0.1' }),
   updateDownload: () => ok({ ok: false, message: '测试桩没有真实更新包' }),
   updateInstall: () => ok({ ok: false, message: '测试桩没有真实安装' }),
+  updatePendingNotes: () => ok({ ok: false }),
   onUpdateProgress: noop,
   clipboardRead: () => ok(''),
   onClipboardText: noop,

@@ -69,6 +69,12 @@
           <label>清晰度<select id="qualitySel"></select></label>
         </div>
         <label id="coverWrap" class="cover-toggle hidden"><input type="checkbox" id="coverChk" checked> 一起下载封面</label>
+        <div id="dyPartsWrap" class="parts-toggle hidden">
+          <span>保存内容</span>
+          <label><input type="checkbox" id="dyPartImg"> 图</label>
+          <label><input type="checkbox" id="dyPartMp3"> MP3</label>
+          <label><input type="checkbox" id="dyPartMp4" checked> MP4</label>
+        </div>
         <div class="row" style="margin-top:12px">
           <button id="downloadBtn" class="btn primary" disabled>选择保存位置并下载</button>
           <button id="retryBtn" class="btn ghost hidden" title="从上次失败的位置继续，不用重新选文件">♻️ 重试（断点续传）</button>
@@ -205,6 +211,14 @@
     <div class="cover-modal-box">
       <button id="coverModalClose" class="qbtn cover-modal-close" type="button" title="关闭">✕</button>
       <img id="coverModalImg" referrerpolicy="no-referrer" alt="封面">
+    </div>
+  </div>
+  <div id="updateNotesModal" class="cover-modal hidden" role="dialog" aria-modal="true" aria-labelledby="updateNotesTitle">
+    <div class="update-notes-box">
+      <button id="updateNotesClose" class="qbtn update-notes-close" type="button" title="关闭">✕</button>
+      <h3 id="updateNotesTitle" class="update-notes-title">更新完成</h3>
+      <div id="updateNotesMeta" class="update-notes-meta"></div>
+      <div id="updateNotesBody" class="update-notes-body"></div>
     </div>
   </div>
   <div id="toast" class="toast hidden" role="status"></div>

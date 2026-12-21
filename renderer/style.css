@@ -394,6 +394,19 @@ details.wx-advanced .row { gap: 7px; }
 .cover-toggle:hover { background: rgba(255, 255, 255, .92); transform: translateY(-1px) scale(1.02); }
 .cover-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--blue); cursor: pointer; }
 
+/* 单图配乐作品：选择保存 图 / MP3 / MP4 */
+.parts-toggle {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  width: fit-content; margin-top: 8px;
+  font-size: 12px; color: #67718a;
+  background: rgba(255, 255, 255, .64);
+  border: 1px solid rgba(255, 255, 255, .9);
+  border-radius: 12px; padding: 6px 12px;
+  box-shadow: var(--rim);
+}
+.parts-toggle label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+.parts-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--blue); cursor: pointer; }
+
 .muted { color: #788297; font-size: 12px; }
 .hidden { display: none !important; }
 .hint { margin-bottom: 12px; line-height: 1.65; }
@@ -521,6 +534,19 @@ button.qcover:hover { transform: scale(1.04); }
   background: rgba(255, 255, 255, .12); box-shadow: 0 24px 70px rgba(8, 12, 24, .45);
 }
 .cover-modal-close { position: absolute; top: 8px; right: 8px; z-index: 1; background: rgba(255, 255, 255, .88); }
+.update-notes-box {
+  position: relative; width: min(86vw, 520px); max-height: 80vh; display: flex; flex-direction: column;
+  padding: 22px 24px 20px; border-radius: 20px; background: rgba(250, 251, 255, .96);
+  border: 1px solid rgba(255, 255, 255, .9); box-shadow: 0 24px 70px rgba(8, 12, 24, .45);
+}
+.update-notes-close { position: absolute; top: 12px; right: 12px; }
+.update-notes-title { margin: 0 36px 6px 0; font-size: 18px; font-weight: 700; color: #1f2430; }
+.update-notes-meta { margin-bottom: 12px; font-size: 12px; color: #7b8291; }
+.update-notes-body {
+  overflow: auto; white-space: pre-wrap; word-break: break-word; user-select: text;
+  padding: 12px 14px; border-radius: 12px; background: rgba(255, 255, 255, .72);
+  border: 1px solid rgba(28, 33, 48, .08); font-size: 13px; line-height: 1.7; color: #3a4152;
+}
 .toast {
   position: fixed; left: 50%; bottom: 28px; z-index: 90; transform: translateX(-50%);
   max-width: min(80vw, 420px); padding: 10px 16px; border-radius: 99px;

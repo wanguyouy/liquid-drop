@@ -99,6 +99,7 @@ contextBridge.exposeInMainWorld('bili', {
   updateCheck: () => ipcRenderer.invoke('update:check'),
   updateDownload: (version) => ipcRenderer.invoke('update:download', version),
   updateInstall: () => ipcRenderer.invoke('update:install'),
+  updatePendingNotes: () => ipcRenderer.invoke('update:pending-notes'),
   onUpdateProgress: (cb) => ipcRenderer.on('update:progress', (_e, p) => cb(p)),
   /* 剪贴板链接识别 */
   clipboardRead: () => ipcRenderer.invoke('clipboard:current'),

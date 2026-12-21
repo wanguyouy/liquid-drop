@@ -168,6 +168,35 @@ function audioUrlsOf(aweme) {
   return out;
 }
 
+/* 图文作品的配乐:music.play_url 常缺失,mp3 地址藏在 video.play_addr
+   (aweme/v1/playwm?video_id=https://.../ies-music/xxx.mp3) 里。
+   必须把 video_id 参数还原成直链,play/playwm 接口对这种音频返回空文件。 */
+function musicAudioUrlsOf(aweme) {
+  const out = [];
+  const push = (u) => {
+    let s = String(u || '').trim();
+    if (!/^https?:\/\//i.test(s)) return;
+    const m = s.match(/[?&]video_id=(https?:\/\/[^&]+)/i);
+    if (m) {
+      try { s = decodeURIComponent(m[1]); } catch (e) { s = m[1]; }
+    }
+    if (!/ies-music\/|\.mp3(?:[?#]|$)/i.test(s)) return;
+    if (!out.includes(s)) out.push(s);
+  };
+  const v = (aweme && aweme.video) || {};
+  for (const key of ['play_addr', 'play_addr_h264', 'play_addr_265', 'download_addr']) {
+    const addr = v[key];
+    if (addr && typeof addr === 'object') {
+      push(addr.uri);
+      for (const u of (addr.url_list || [])) push(u);
+    } else if (typeof addr === 'string') {
+      push(addr);
+    }
+  }
+  for (const u of audioUrlsOf(aweme)) if (!out.includes(u)) out.push(u);
+  return out;
+}
+
 /* ---------- 4. 解析 + 抓取 ---------- */
 
 function urlOf(x) {
@@ -233,9 +262,10 @@ function parseShareHtml(html, wantId, wantKind) {
   if (wantKind === 'note' && !imgs.length && vids.length) kind = 'video';
   if (wantKind === 'video' && !vids.length && imgs.length) kind = 'images';
 
-  // 图文作品的 video 字段常是空壳/占位,别把它当视频地址交出去
+  // 图文作品的 video 字段常是空壳/占位,别把它当视频地址交出去;
+  // 但其中的配乐 mp3 要留给「单图配乐」合成视频用
   const useVids = kind === 'images' ? [] : vids;
-  const useAuds = kind === 'images' ? [] : auds;
+  const useAuds = kind === 'images' ? musicAudioUrlsOf(hit) : auds;
 
   return Object.assign({
     ok: kind !== 'unknown',
@@ -293,6 +323,7 @@ module.exports = {
   findAwemeById,
   videoUrlsOf,
   audioUrlsOf,
+  musicAudioUrlsOf,
   coverOf,
   parseShareHtml,
   fetchShare,
