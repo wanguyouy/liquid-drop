@@ -743,6 +743,11 @@ function redownloadTask(t) {
   parseShare();
 }
 
+function queueMetaText(t) {
+  const size = t.total ? fmtSize(t.received) + ' / ' + fmtSize(t.total) : (t.received ? fmtSize(t.received) : '');
+  return (size ? size + ' · ' : '') + (t.dest || '');
+}
+
 function renderQueue() {
   const box = $('queueList');
   if (!box) return;
@@ -754,15 +759,13 @@ function renderQueue() {
     const isGallery = isManual && t.kind === 'gallery';
     const showPct = isManual ? (!isGallery && (Number(t.total) || 0) > 0) : true;
     const pct = showPct ? queuePct(t) : 0;
-    const showBar = isManual ? (!isGallery && (Number(t.total) || 0) > 0) : true;
     let meta;
     if (t.status === 'error' && t.error) {
       meta = '<span class="qerr">' + esc(t.error) + '</span> · ' + esc(t.dest);
     } else if (isGallery) {
       meta = esc(t.dest);
     } else {
-      const size = t.total ? fmtSize(t.received) + ' / ' + fmtSize(t.total) : (t.received ? fmtSize(t.received) : '');
-      meta = (size ? esc(size) + ' · ' : '') + esc(t.dest);
+      meta = esc(queueMetaText(t));
     }
     const bar = t.status === 'done' ? 'bar-pink' : 'bar-blue';
     const btns = [];
@@ -784,18 +787,34 @@ function renderQueue() {
         '<span class="qstatus ' + queueStatusClass(t.status) + '">' + queueStatusText(t.status) + (showPct ? ' ' + pct + '%' : '') + '</span>' +
         btns.join('') +
       '</div>' +
-      (showBar ? '<div class="progress slim"><div class="bar ' + bar + '" style="width:' + pct + '%"></div></div>' : '') +
+      (!isGallery ? '<div class="progress slim' + (showPct ? '' : ' hidden') + '"><div class="bar ' + bar + '" style="width:' + pct + '%"></div></div>' : '') +
       '<div class="qmeta">' + meta + '</div>' +
     '</div>';
   }).join('');
 }
 
 function updateQueueProgress(p) {
-  const t = queueTasks.find((x) => x.id === p.taskId);
-  if (!t) return;
+  const index = queueTasks.findIndex((x) => x.id === p.taskId);
+  const t = queueTasks[index];
+  if (!t || t.status === 'done' || t.status === 'error') return;
   t.received = p.received || 0;
   if (p.total) t.total = p.total;
-  renderQueue();
+
+  // 进度事件只改当前行，保留封面、按钮焦点和进度条的过渡状态。
+  const row = $('queueList')?.children[index];
+  if (!row || row.dataset.qid !== String(t.id)) return;
+  const bar = row.querySelector('.bar');
+  if (!bar) return; // 图集没有字节进度
+  const showPct = t.engine !== 'manual' || Number(t.total) > 0;
+  const pct = queuePct(t);
+  bar.parentNode.classList.toggle('hidden', !showPct);
+  if (bar.style.width !== pct + '%') bar.style.width = pct + '%';
+  const status = row.querySelector('.qstatus');
+  const label = queueStatusText(t.status) + (showPct ? ' ' + pct + '%' : '');
+  if (status.textContent !== label) status.textContent = label;
+  const meta = row.querySelector('.qmeta');
+  const text = queueMetaText(t);
+  if (meta.textContent !== text) meta.textContent = text;
 }
 
 async function refreshQueue() {
@@ -1172,13 +1191,20 @@ async function maybeShowUpdateNotes() {
     if (!modal) return;
     const version = String(r.version || r.toVersion || '').replace(/^v/i, '');
     const fromVersion = String(r.fromVersion || '').replace(/^v/i, '');
+    if (!version) return;
+    const last = window.localStorage?.getItem('lastRunVersion');
+    const previous = last || fromVersion;
+    if (last === version) return;
+    if (!previous || version.localeCompare(previous, 'en', { numeric: true }) <= 0 || !String(r.notes || '').trim()) {
+      window.localStorage?.setItem('lastRunVersion', version);
+      return;
+    }
     const title = $('updateNotesTitle');
-    if (title) title.textContent = version ? '已更新至 v' + version : '更新完成';
+    if (title) title.textContent = '已更新至 v' + version;
     const meta = $('updateNotesMeta');
     if (meta) {
       const parts = [];
-      if (fromVersion && version) parts.push('v' + fromVersion + ' → v' + version);
-      else if (version) parts.push('v' + version);
+      parts.push('v' + previous + ' → v' + version);
       const date = fmtUpdateDate(r.publishedAt);
       if (date) parts.push(date);
       meta.textContent = parts.join(' · ');
@@ -1189,8 +1215,9 @@ async function maybeShowUpdateNotes() {
       body.textContent = notes || '本次更新没有提供更新日志。';
     }
     modal.classList.remove('hidden');
+    window.localStorage?.setItem('lastRunVersion', version);
   } catch (e) {
-    /* ignore */
+    console.warn('更新日志读取失败', e.message);
   }
 }
 
@@ -1300,11 +1327,11 @@ window.bili.onDlProgress(({ key, taskId, received, total }) => {
 window.bili.onLoginSuccess((info) => setAccount(info));
 
 /* ---------- 初始化 ---------- */
+maybeShowUpdateNotes();
 (async () => {
   const info = await window.bili.checkLogin();
   setAccount(info);
   await refreshQueue();
-  maybeShowUpdateNotes();
   /* 侧边栏导航：一次只显示一个工作区；记住上次停在哪个模块 */
   const navMap = { download: 'navDownload', tglocal: 'navTglocal', wx: 'navWx', emoji: 'navEmoji' };
   const viewMap = { download: 'viewDownload', tglocal: 'viewTglocal', wx: 'viewWx', emoji: 'viewEmoji' };

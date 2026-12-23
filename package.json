@@ -1,7 +1,7 @@
 {
   "name": "liquid-drop",
   "productName": "Liquid Drop",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "多平台内容下载 + B 站批量取关桌面工具(Electron)",
   "main": "main.js",
   "author": "local",

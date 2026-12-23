@@ -728,8 +728,16 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     evalIn("(function(){var row=document.getElementById('queueList').children[1].children[0];for(var i=0;i<row.children.length;i++){if(row.children[i].dataset&&row.children[i].dataset.qact==='retry')return row.children[i].dataset.qact;}return '';})()") === 'retry');
   check('失败原因显示在任务行', /模拟断网/.test(qHtml()));
 
+  const queueNode = selector => evalIn("document.querySelector('#queueList " + selector + "')");
+  const stableNodes = ['.qitem', '.bar', '.qbtn'].map(queueNode);
+  for (let received = 251; received < 750; received += 5) {
+    log.dlProgressCbs[0]({ key: 'queue', taskId: 'qa', received, total: 1000 });
+  }
   log.dlProgressCbs[0]({ key: 'queue', taskId: 'qa', received: 750, total: 1000 });
   await wait(20);
+  check('连续进度保留任务卡片、进度条和相邻任务按钮',
+    ['.qitem', '.bar', '.qbtn'].every((sel, i) => stableNodes[i] && queueNode(sel) === stableNodes[i]));
+  check('原进度条更新到 75%', stableNodes[1].style.width === '75%');
   check('进度按 taskId 只更新对应任务', /下载中 75%/.test(qHtml()), qHtml().slice(0, 200));
   check('另一条任务进度未被串改', /失败 10%/.test(qHtml()));
 
@@ -931,6 +939,12 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     has('installUpdateBtn', 'hidden') && /已是最新版本 v1\.0\.2/.test(st('updateStatus')),
     st('updateStatus'));
 
+  const seenNotes = new Map();
+  sandbox.window.localStorage = { getItem: k => seenNotes.get(k), setItem: (k,v) => seenNotes.set(k,v) };
+  sandbox.window.bili.updatePendingNotes = () => ok({ ok: true, version: '1.0.1', notes: '首次安装' });
+  await evalIn('maybeShowUpdateNotes()');
+  check('全新安装不弹出日志', has('updateNotesModal', 'hidden') && seenNotes.get('lastRunVersion') === '1.0.1');
+  seenNotes.clear();
   /* 16b. 更新完成后首次启动:弹出更新日志,正文按纯文本渲染 */
   sandbox.window.bili.updatePendingNotes = () => ok({
     ok: true, version: '1.0.2', fromVersion: '1.0.1',
@@ -946,8 +960,11 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     st('updateNotesTitle') + ' | ' + st('updateNotesMeta') + ' | ' + st('updateNotesBody'));
   evalIn("document.getElementById('updateNotesClose').click()");
   check('点关闭按钮隐藏更新日志弹窗', has('updateNotesModal', 'hidden'));
+  await evalIn('maybeShowUpdateNotes()');
+  check('同版本不重复弹出日志', has('updateNotesModal', 'hidden'));
+
   sandbox.window.bili.updatePendingNotes = () => ok({
-    ok: true, version: '1.0.2', fromVersion: '1.0.1',
+    ok: true, version: '1.0.3',
     notes: '<img src=x onerror=alert(1)>',
   });
   evalIn('maybeShowUpdateNotes()');

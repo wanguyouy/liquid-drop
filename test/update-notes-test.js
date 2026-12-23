@@ -1,4 +1,4 @@
-/* 更新日志落盘/读取:版本匹配才展示,读一次就删 */
+/* 更新日志按版本读取，保留当前和待安装版本 */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -24,26 +24,19 @@ try {
   });
   check('保存待展示更新日志', saved === true && fs.existsSync(pendingFile));
 
-  const wrong = updater.takePendingUpdate(dir, '1.0.3');
-  check('版本不匹配不展示且删除待展示文件', wrong === null && !fs.existsSync(pendingFile), JSON.stringify(wrong));
-
-  updater.savePendingUpdate(dir, {
-    fromVersion: '1.0.3',
-    toVersion: '1.0.4',
-    releaseName: 'Liquid Drop v1.0.4',
-    publishedAt: '2026-12-21T12:00:00Z',
-    notes: '- 新增单图配乐',
-  });
-  const got = updater.takePendingUpdate(dir, 'v1.0.4');
+  const wrong = updater.readUpdateNotes(dir, '1.0.3');
+  check('旧版本启动保留新版日志', !wrong.notes && fs.existsSync(pendingFile));
+  const got = updater.readUpdateNotes(dir, 'v1.0.4');
   check('新版本启动读到更新日志',
     !!(got && got.ok && got.version === '1.0.4' && got.fromVersion === '1.0.3' &&
-      got.releaseName === 'Liquid Drop v1.0.4' && got.notes === '- 新增单图配乐' && !fs.existsSync(pendingFile)),
+      got.releaseName === 'Liquid Drop v1.0.4' && got.notes === '- 新增单图配乐' && fs.existsSync(pendingFile)),
     JSON.stringify(got));
-  check('同一条更新日志只展示一次', updater.takePendingUpdate(dir, '1.0.4') === null);
+  check('可重复查看日志', updater.readUpdateNotes(dir, '1.0.4').notes === got.notes);
+  check('手动安装读取内置日志并清理旧记录', updater.readUpdateNotes(dir, '1.0.5').notes.includes('工作台') && !fs.existsSync(pendingFile));
 
   fs.writeFileSync(pendingFile, '{broken', 'utf8');
-  check('损坏的待展示文件返回空并清理', updater.takePendingUpdate(dir, '1.0.4') === null && !fs.existsSync(pendingFile));
-  check('没有待展示文件时返回空', updater.takePendingUpdate(dir, '1.0.4') === null);
+  check('损坏的待展示文件返回空并清理', !updater.readUpdateNotes(dir, '1.0.4').notes && !fs.existsSync(pendingFile));
+  check('没有待展示文件时返回空', !updater.readUpdateNotes(dir, '1.0.4').notes);
   check('未指定目录不落盘', updater.savePendingUpdate('', { toVersion: '1.0.4' }) === false);
 } finally {
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* ignore */ }

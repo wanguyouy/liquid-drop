@@ -182,7 +182,7 @@ function launchInstaller(installerPath) {
   }
 }
 
-/* 更新安装前把更新日志写到 userData，新版本首次启动时读一次并弹窗 */
+/* 更新安装前把更新日志写到 userData，由渲染层在展示后记录版本 */
 const PENDING_FILE = 'update-pending.json';
 const stripV = (v) => String(v || '').trim().replace(/^v/i, '');
 
@@ -207,7 +207,17 @@ function savePendingUpdate(userDataDir, info) {
   }
 }
 
-function takePendingUpdate(userDataDir, currentVersion) {
+function readUpdateNotes(userDataDir, currentVersion) {
+  const version = stripV(currentVersion);
+  const bundled = require('./renderer/release-notes.json')[version] || '';
+  const pending = readPendingUpdate(userDataDir, version);
+  return {
+    ok: true, version, ...pending,
+    notes: pending?.notes.trim() || bundled,
+  };
+}
+
+function readPendingUpdate(userDataDir, currentVersion) {
   const dir = String(userDataDir || '');
   if (!dir) return null;
   const file = path.join(dir, PENDING_FILE);
@@ -215,11 +225,10 @@ function takePendingUpdate(userDataDir, currentVersion) {
     if (!fs.existsSync(file)) return null;
     let d = null;
     try { d = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { d = null; }
-    fs.rmSync(file, { force: true });
-    if (!d) return null;
     const cur = stripV(currentVersion);
-    const to = stripV(d.toVersion);
-    if (!cur || !to || to !== cur) return null;
+    const to = stripV(d?.toVersion);
+    if (!to || compareVersions(cur, to) > 0) fs.rmSync(file, { force: true });
+    if (!cur || to !== cur) return null;
     return {
       ok: true,
       version: cur,
@@ -244,5 +253,5 @@ module.exports = {
   downloadInstaller,
   launchInstaller,
   savePendingUpdate,
-  takePendingUpdate,
+  readUpdateNotes,
 };

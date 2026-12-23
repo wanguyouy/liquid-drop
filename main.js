@@ -2058,8 +2058,6 @@ ipcMain.handle('update:install', async () => {
       downloadedUpdate = null;
       return { ok: false, message: '更新包已不存在，请重新下载' };
     }
-    const r = updater.launchInstaller(downloadedUpdate.path);
-    if (!r.ok) return r;
     const version = downloadedUpdate.version;
     updater.savePendingUpdate(app.getPath('userData'), {
       fromVersion: downloadedUpdate.fromVersion || app.getVersion(),
@@ -2068,6 +2066,8 @@ ipcMain.handle('update:install', async () => {
       publishedAt: downloadedUpdate.publishedAt,
       notes: downloadedUpdate.notes,
     });
+    const r = updater.launchInstaller(downloadedUpdate.path);
+    if (!r.ok) return r;
     setTimeout(() => { try { app.quit(); } catch (e) { /* ignore */ } }, 400);
     return { ok: true, version: version };
   } catch (e) {
@@ -2077,7 +2077,7 @@ ipcMain.handle('update:install', async () => {
 
 ipcMain.handle('update:pending-notes', async () => {
   try {
-    return updater.takePendingUpdate(app.getPath('userData'), app.getVersion()) || { ok: false };
+    return updater.readUpdateNotes(app.getPath('userData'), app.getVersion()) || { ok: false };
   } catch (e) {
     return { ok: false };
   }

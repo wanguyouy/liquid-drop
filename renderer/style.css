@@ -486,11 +486,8 @@ details.wx-advanced .row { gap: 7px; }
   border-radius: 15px; padding: 11px 13px;
   background: rgba(255, 255, 255, .5);
   box-shadow: var(--rim), 0 4px 14px rgba(35, 48, 88, .06);
-  transition: transform .16s var(--spring);
-  animation: q-in .18s var(--spring) both;
 }
-@keyframes q-in { from { opacity: 0; transform: translateY(10px) scale(.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
-.qitem:hover { transform: translateY(-1px); box-shadow: var(--rim), 0 8px 22px rgba(35, 48, 88, .11); }
+.qitem .bar { transition: width .15s linear; }
 .qrow { display: flex; align-items: center; gap: 8px; }
 .qtitle { flex: 1; min-width: 0; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qstatus {
