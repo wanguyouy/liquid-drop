@@ -8,27 +8,19 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <!-- 液态玻璃需要「背景可折射」：三层柔光斑缓慢漂浮，玻璃卡片模糊它们 -->
-  <div class="ambient" aria-hidden="true">
-    <span class="glow glow-a"></span>
-    <span class="glow glow-b"></span>
-    <span class="glow glow-c"></span>
-    <span class="grain"></span>
-  </div>
   <div class="app-shell">
     <aside class="sidebar">
       <div class="side-brand">
-        <span class="logo">◈</span>
+        <span class="logo"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C10 6 4 11 4 15a8 8 0 0 0 16 0c0-4-6-9-8-13ZM8 15q0 3 3 4"/></svg></span>
         <div>
           <div class="brand-name">Liquid Drop</div>
-          <div class="brand-sub">下载 · 工具</div>
         </div>
       </div>
       <nav class="side-nav">
-        <button id="navDownload" class="nav-item active" data-view="download"><span class="nav-ico">▶</span>视频下载</button>
-        <button id="navTglocal" class="nav-item" data-view="tglocal"><span class="nav-ico">◱</span>本地缓存恢复</button>
-        <button id="navWx" class="nav-item" data-view="wx"><span class="nav-ico">⬇</span>微信视频号</button>
-        <button id="navEmoji" class="nav-item" data-view="emoji"><span class="nav-ico">★</span>表情包导出</button>
+        <button id="navDownload" class="nav-item active" data-view="download"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></svg>视频下载</button>
+        <button id="navTglocal" class="nav-item" data-view="tglocal"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h7l2 2h9v12H3z M9 14h6m-3-3v6"/></svg>本地缓存恢复</button>
+        <button id="navWx" class="nav-item" data-view="wx"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h12v14H3z M15 10l6-4v12l-6-4"/></svg>微信视频号</button>
+        <button id="navEmoji" class="nav-item" data-view="emoji"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 14q4 5 8 0M9 9v1m6-1v1"/></svg>表情包导出</button>
       </nav>
       <div class="side-foot">
         <button id="checkUpdateBtn" class="btn ghost small side-btn" title="从 Gitee Release 检查新版本">检查更新</button>
@@ -45,19 +37,18 @@
     <div class="app-body">
       <main>
         <div id="viewDownload" class="view" data-view="download">
-    <!-- 左：视频下载　右：下载队列（窄窗口自动叠回单栏） -->
     <div class="split">
     <!-- 视频下载(主功能) -->
     <section class="card">
       <div class="card-head">
-        <span class="step step-blue">▶</span><h2>视频下载</h2>
-        <span class="badge-soft">B站 · 抖音 · 公众号 · 支付宝 · Telegram</span>
+        <h2>视频下载</h2>
       </div>
-      <div class="row" style="align-items: flex-start">
-        <textarea id="shareInput" rows="2" class="share-input"
+      <div class="row compose">
+        <textarea id="shareInput" aria-label="视频链接或分享文案" rows="2" class="share-input"
                   placeholder="粘贴链接、分享文案，或 BV 号"></textarea>
-        <button id="parseBtn" class="btn primary">解析</button>
+        <button id="parseBtn" class="btn primary">解析链接</button>
       </div>
+      <p class="platforms">支持 B 站、抖音、微信公众号、支付宝和 Telegram</p>
       <div id="platformBadge" class="plat-badge hidden"></div>
       <div id="parseStatus" class="muted"></div>
       <div id="videoPanel" class="hidden">
@@ -91,12 +82,13 @@
     <!-- 下载队列:多任务并行,链接与进度落盘 -->
     <section class="card" id="queueCard">
       <div class="card-head">
-        <span class="step step-blue">≡</span><h2>下载队列</h2>
+        <h2>下载队列</h2>
         <span class="badge-soft" id="queueCount">0 个任务</span>
         <button id="queueClearBtn" class="btn ghost small" style="margin-left:auto">清除已完成</button>
       </div>
-      <div class="muted hint">Telegram 任务退出后自动续传；视频/图集保存链接，可随时点「重下」。最多同时下 3 个。</div>
       <div id="queueList" class="queue-list"></div>
+      <div class="empty-queue"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14l4-9h10l4 9v6H3zM3 14h5l2 3h4l2-3h5"/></svg><strong>暂无下载任务</strong>添加下载后，可在这里查看进度</div>
+      <p class="queue-note">最多同时下载 3 个任务。Telegram 任务自动续传，视频和图集可重新下载。</p>
     </section>
     </div><!-- /split -->
         </div><!-- /view: download -->
@@ -105,10 +97,10 @@
     <!-- Telegram 本地缓存恢复(离线:解本机 Telegram Desktop 缓存) -->
     <details class="card fold-card" id="tgLocalCard">
       <summary class="card-head">
-        <span class="step step-blue">◱</span><h2>Telegram 本地缓存恢复</h2>
-        <span class="badge-soft">离线 · 私密频道也能取</span>
+        <h2>Telegram 本地缓存恢复</h2>
+        <span class="badge-soft">离线模式</span>
       </summary>
-      <div class="muted hint">不联网，直接解本机 Telegram Desktop 缓存，私密频道也能导出。</div>
+      <div class="muted hint">扫描本机 Telegram Desktop 缓存，选择要导出的文件。</div>
       <div class="row">
         <input id="tglPath" class="share-input" placeholder="tdata 路径（留空自动检测）">
         <button id="tglScanBtn" class="btn primary">扫描本地缓存</button>
@@ -144,7 +136,7 @@
     <!-- 微信视频号(实验:捕获原始流直存,不解密) -->
     <details class="card fold-card" id="wxCard">
       <summary class="card-head">
-        <span class="step step-blue">⬇</span><h2>微信视频号下载</h2>
+        <h2>微信视频号下载</h2>
         <span class="badge-soft">实验 · 直存原始流</span>
       </summary>
       <div class="muted">微信运行中也能直接点「一键启动」→ 重新打开视频号播放视频。证书自动安装；微信未运行时会顺带刷新 WebView 缓存。</div>
@@ -174,7 +166,7 @@
     <!-- 微信表情包导出 -->
     <details class="card fold-card" id="emojiCard">
       <summary class="card-head">
-        <span class="step step-blue">★</span><h2>表情包导出</h2>
+        <h2>表情包导出</h2>
         <span class="badge-soft">微信收藏表情</span>
       </summary>
       <div class="muted">导出微信收藏表情，首次自动下载工具，杀软弹窗请放行。</div>
@@ -226,6 +218,5 @@
   <script src="common.js"></script>
   <script src="app.js"></script>
   <script src="tgl-local.js"></script>
-  <script src="glow.js"></script>
 </body>
 </html>
